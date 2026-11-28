@@ -29,7 +29,7 @@ namespace strata::program {
 using StageWorkerIsEOS = std::function<bool(int32_t token)>;
 
 struct StageWorkerConfig {
-    std::string worker_data_endpoint;    // Tectonic: was `agent`; the daemon's data connection, HOST:PORT
+    int worker_data_port = 0;           // Tectonic: was `agent`; the daemon's data port, dialled on loopback
     // Tectonic: the signal connection (cancel/shutdown) and the hello handshake on both connections are
     // wired up below, and (wire v4, ADR 0005; extended by the ADR 0005 addendum below) this loop's own
     // request bookkeeping is keyed by BoundaryFrame::request_id, with `batch` independently resident slots
@@ -39,7 +39,7 @@ struct StageWorkerConfig {
     // steps combined into one kernel call, S > 1): this loop always calls it (or the equivalent compute
     // callback) with exactly one active slot per invocation. See docs/FORK_LOG.md's 2026-11-19 section for
     // why that split is real in the underlying Verifier/BSlot implementation, not assumed.
-    std::string worker_signal_endpoint;
+    int worker_signal_port = 0;
     std::string instance_id;
     // --batch's value, self-reported in hello, AND the number of resident slots this loop actually
     // maintains (slot_state below is sized to it). A caller that wants true kernel-level batched
@@ -101,8 +101,6 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
                              StageWorkerStats* stats, std::string& err) {
     using namespace core;
     BoundarySocket link;
-    std::string host;
-    int port = 0;
     // The socket timeout is the idle window, not the request's duration: a stage that has nothing to do yet must
     // sit still until the entry stage's prompt arrives. 120 s was measured to be too short on a 4K prompt (the
     // head's prefill alone is ~45 s and the tail had already given up), and a longer prompt is worse. The default
@@ -112,11 +110,10 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
         const int v = std::atoi(e);
         if (v > 0) idle_ms = v;
     }
-    if (!boundary_parse_address(c.worker_data_endpoint, host, port, err) ||
-        !link.connect_to(host, port, idle_ms, err)) return false;
+    if (!link.connect_to("127.0.0.1", c.worker_data_port, idle_ms, err)) return false;
     if (!link.set_timeouts(idle_ms, idle_ms, err)) return false;
-    std::fprintf(stderr, "worker: linked to the daemon's data endpoint at %s, layers [%lld,%lld)\n",
-                 c.worker_data_endpoint.c_str(), (long long) c.lo, (long long) c.hi);
+    std::fprintf(stderr, "worker: linked to the daemon's data port 127.0.0.1:%d, layers [%lld,%lld)\n",
+                 c.worker_data_port, (long long) c.lo, (long long) c.hi);
 
     // Tectonic: the handshake, on both connections. Order between the two connections is not required
     // (docs/design/engine.md: "两条连接谁先连谁后连不强制顺序") - this implementation happens to connect
@@ -133,16 +130,14 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
 
     core::BoundarySocket signal_link;
     bool have_signal = false;
-    if (!c.worker_signal_endpoint.empty()) {
-        std::string shost; int sport = 0;
-        if (!boundary_parse_address(c.worker_signal_endpoint, shost, sport, err) ||
-            !signal_link.connect_to(shost, sport, idle_ms, err)) return false;
+    if (c.worker_signal_port > 0) {
+        if (!signal_link.connect_to("127.0.0.1", c.worker_signal_port, idle_ms, err)) return false;
         if (!signal_link.set_timeouts(idle_ms, idle_ms, err)) return false;
         if (!core::control_send_hello(signal_link, hello, err)) return false;
         if (!core::control_recv_hello_reply(signal_link, err)) return false;
         have_signal = true;
-        std::fprintf(stderr, "worker: linked to the daemon's signal endpoint at %s\n",
-                     c.worker_signal_endpoint.c_str());
+        std::fprintf(stderr, "worker: linked to the daemon's signal port 127.0.0.1:%d\n",
+                     c.worker_signal_port);
     }
     if (!core::control_send_ready(link, err)) return false;
 

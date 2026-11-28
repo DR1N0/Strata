@@ -784,18 +784,18 @@ struct Options {
     /// --listen/--downstream/--orch ring, which this fork removed. They are Tectonic's own addition.)
     //
     // Tectonic: --tectonic is the mode switch (bare, no value), separate on purpose from the fields it
-    // requires (worker_data_endpoint, worker_signal_endpoint, instance_id, plus an explicit --layers range).
+    // requires (worker_data_port, worker_signal_port, instance_id, plus an explicit --layers range).
     // The engine used to treat "was --agent given a value" as the mode switch, which meant a typo'd or missing
     // flag fell through to a different top-level mode silently instead of failing loudly. See the --tectonic
     // dispatch below for the hard-error check this buys.
     bool tectonic = false;
-    // Tectonic: was --agent HOST:PORT; renamed because "agent" is retired Tectonic-side terminology (it used
-    // to mean this process itself) and collides with "AI agent" in today's usage. The daemon's data
-    // connection: gen/delta/done/error and the hello handshake.
-    std::string worker_data_endpoint;
-    // Tectonic: new. The daemon's signal connection: cancel/shutdown, kept off the data connection so a
-    // cancel is never queued behind a multi-MB prefill frame.
-    std::string worker_signal_endpoint;
+    // Tectonic: the daemon's data connection (gen/delta/done/error and the hello handshake). A PORT, not
+    // HOST:PORT: both connections here are loopback, the host is always 127.0.0.1, and the old endpoint form
+    // was left over from an "engine might be somewhere else" assumption that never held (ADR 0009).
+    int worker_data_port = 0;
+    // Tectonic: the daemon's signal connection (cancel/shutdown), kept off the data connection so a cancel is
+    // never queued behind a multi-MB prefill frame. Same loopback-port shape as the data side.
+    int worker_signal_port = 0;
     // Tectonic: new. Echoed into hello so the daemon can tell this instance apart from a leftover one on the
     // same port.
     std::string instance_id;
@@ -3925,10 +3925,10 @@ int main(int argc, char** argv) {
             o.layer_end = std::atoll(comma + 1);
         }
         // Tectonic: --tectonic is the mode switch; see its field comment above for why it is separate from
-        // --worker-data-endpoint instead of the old single "--agent HOST:PORT" that was both at once.
+        // --worker-data-port instead of the old single "--agent HOST:PORT" that was both at once.
         else if (a == "--tectonic") o.tectonic = true;
-        else if (a == "--worker-data-endpoint") o.worker_data_endpoint = next("--worker-data-endpoint");
-        else if (a == "--worker-signal-endpoint") o.worker_signal_endpoint = next("--worker-signal-endpoint");
+        else if (a == "--worker-data-port") o.worker_data_port = std::atoi(next("--worker-data-port"));
+        else if (a == "--worker-signal-port") o.worker_signal_port = std::atoi(next("--worker-signal-port"));
         else if (a == "--instance-id") o.instance_id = next("--instance-id");
         else if (a == "--rope-scaling") o.rope_scaling = next("--rope-scaling");
         else if (a == "--rope-scale") o.rope_scale = std::atof(next("--rope-scale"));
@@ -24067,8 +24067,8 @@ int main(int argc, char** argv) {
         // Tectonic: --tectonic chose this branch; everything it needs is a hard error here rather than a
         // silent fall-through to a different mode. This is the point of splitting the mode switch from its
         // parameters - see the --tectonic field comment.
-        if (o.worker_data_endpoint.empty() || o.worker_signal_endpoint.empty() || o.instance_id.empty()) {
-            std::fprintf(stderr, "stage: --tectonic requires --worker-data-endpoint, --worker-signal-endpoint "
+        if (o.worker_data_port <= 0 || o.worker_signal_port <= 0 || o.instance_id.empty()) {
+            std::fprintf(stderr, "stage: --tectonic requires --worker-data-port, --worker-signal-port "
                                  "and --instance-id\n");
             return 2;
         }
@@ -24459,12 +24459,12 @@ int main(int argc, char** argv) {
         // The mesh form: this engine links to the daemon's two endpoints, listens on nothing, and knows no
         // topology. It is the only stage form left: the ring's --listen/--downstream/--orch path was removed
         // when --agent replaced it, and --agent itself was later split into --tectonic (mode) plus
-        // --worker-data-endpoint/--worker-signal-endpoint (parameters) - see the --tectonic field comment.
+        // --worker-data-port/--worker-signal-port (parameters) - see the --tectonic field comment.
         experts_out = &worker_stats.experts_streamed;
         filebytes_out = &worker_stats.file_read_bytes;
         strata::program::StageWorkerConfig wc;
-        wc.worker_data_endpoint = o.worker_data_endpoint;
-        wc.worker_signal_endpoint = o.worker_signal_endpoint;
+        wc.worker_data_port = o.worker_data_port;
+        wc.worker_signal_port = o.worker_signal_port;
         wc.instance_id = o.instance_id;
         wc.batch = n_slots;
         wc.lo = o.layer_begin; wc.hi = o.layer_end;
