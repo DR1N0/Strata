@@ -21,6 +21,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace strata::program {
@@ -212,6 +213,43 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
         request_slot.erase(it);
     };
 
+    // Tectonic (2026-11-29 two-machine cancel test): a cancelled request can still have a continuation
+    // frame in flight - entry may have already sent position N+1 when the cancel landed - and release_slot
+    // erases every trace of it, so the position branch below could not tell "cancelled a moment ago" from
+    // "never admitted" and killed the stage (`a position continues a request this stage never started`).
+    // Measured on real hardware: 3 of 4 cancel-while-idle cycles took that fatal, so every cancelled
+    // request could cost an engine restart. The prompt-chunk branch already tolerated the same condition
+    // (it drops the frame), so the tombstone only restores symmetry for the path that did not.
+    //
+    // Bounded on purpose: the reliable end-marker (entry's kBoundaryEnd) is usually NOT sent for a
+    // cancelled request, so entries must also age out rather than wait for a frame that never comes.
+    // Only this thread touches these (drains run on the main loop, the signal thread only sets flags).
+    const size_t kCancelledTombstones = 64;
+    std::deque<uint64_t> cancelled_order;
+    std::unordered_set<uint64_t> cancelled_set;
+    auto remember_cancelled = [&](uint64_t rid) {
+        std::lock_guard<std::mutex> lock(state_mu);
+        if (cancelled_set.insert(rid).second) {
+            cancelled_order.push_back(rid);
+            while (cancelled_order.size() > kCancelledTombstones) {
+                cancelled_set.erase(cancelled_order.front());
+                cancelled_order.pop_front();
+            }
+        }
+    };
+    auto forget_cancelled = [&](uint64_t rid) {
+        std::lock_guard<std::mutex> lock(state_mu);
+        if (cancelled_set.erase(rid) > 0) {
+            for (auto it = cancelled_order.begin(); it != cancelled_order.end(); ++it) {
+                if (*it == rid) { cancelled_order.erase(it); break; }
+            }
+        }
+    };
+    auto was_cancelled_before = [&](uint64_t rid) {
+        std::lock_guard<std::mutex> lock(state_mu);
+        return cancelled_set.find(rid) != cancelled_set.end();
+    };
+
     // Tectonic: shutdown still ends the whole process regardless of how many requests are in flight -
     // there is no per-request "stop accepting new work but drain the rest" in this round.
     std::atomic<bool> shutdown_requested{false};
@@ -308,6 +346,7 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
                 std::fprintf(stderr, "worker: cancelled request %llu while idle (no further frame was coming)\n",
                              (unsigned long long) rid);
             }
+            remember_cancelled(rid);
             std::lock_guard<std::mutex> lock(state_mu);
             release_slot(rid);
         }
@@ -640,6 +679,7 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
                 std::lock_guard<std::mutex> lock(state_mu);
                 release_slot(in.request_id);
             }
+            forget_cancelled(in.request_id);
             if (stats) {
                 std::fprintf(stderr,
                              "WDONE requests=%lld lo=%lld hi=%lld positions=%lld prompt_positions=%lld "
@@ -687,7 +727,25 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
             if (slot < 0) slot = find_slot(in.request_id);
             if (slot >= 0) was_cancelled = slot_state[(size_t) slot].cancelled.exchange(false, std::memory_order_relaxed);
         }
-        if (slot < 0) { err = "worker: a position continues a request this stage never started"; return false; }
+        if (slot < 0) {
+            if (was_cancelled_before(in.request_id)) {
+                // The request was cancelled while this continuation was already in flight. It is stale,
+                // not a protocol error: drop it exactly like the prompt-chunk branch drops a chunk for a
+                // slot it no longer tracks. Logged because this is the case that used to kill the stage.
+                std::fprintf(stderr,
+                             "worker: dropped a position for cancelled request %llu at pos %lld "
+                             "(continuation was already in flight when the cancel landed)\n",
+                             (unsigned long long) in.request_id, (long long) in.pos0);
+                std::fflush(stderr);
+                continue;
+            }
+            std::fprintf(stderr,
+                         "worker: a position refuses to continue request %llu at pos %lld "
+                         "(no slot and no tombstone: genuinely never started)\n",
+                         (unsigned long long) in.request_id, (long long) in.pos0);
+            err = "worker: a position continues a request this stage never started";
+            return false;
+        }
         if (was_cancelled) {
             // The entry bridge gets the real answer here (JSON `error{code:"cancelled"}`, the contract's
             // actual shape) instead of the known wire-level gap below: it knows which request_ids are its
@@ -717,6 +775,7 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
                 std::fprintf(stderr, "worker: cancelled request %llu at position %lld\n",
                              (unsigned long long) in.request_id, (long long) in.pos0);
             }
+            remember_cancelled(in.request_id);
             std::lock_guard<std::mutex> lock(state_mu);
             release_slot(in.request_id);
             continue;
