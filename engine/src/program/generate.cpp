@@ -5278,6 +5278,21 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: --native-ple-postops requires PLE enabled\n");
         return 2;
     }
+    // The model source is checked before the PLE table, because PLE is a property OF a model:
+    // a command line that names no model at all used to report "ple-gguf is required", which is
+    // true but answers a question nobody asked. Whichever mode is in use (serve, generate,
+    // tectonic), one of these has to be there, and saying so first is the difference between
+    // a wrong-looking error and a useful one.
+    // A default --pack exists ("pack/full"), so "was one given" is not the question - whether
+    // the model it names is actually there is. Asking that first is what turns the old
+    // "ple-gguf is required" (true, but about the second half of a model that is not present)
+    // into "there is no model here".
+    const bool have_native = !o.native_preset.empty();
+    const bool have_pack = !o.pack.empty() && std::filesystem::exists(o.pack);
+    if (!have_native && !have_pack) {
+        std::fprintf(stderr, "strata generate: no model: %s does not exist and --native was not given\n", o.pack.c_str());
+        return 2;
+    }
     if (!o.no_ple && o.ple_gguf.empty()) {
         std::fprintf(stderr, "strata generate: --ple-gguf is required; --no-ple explicitly enables a diagnostic ablation\n");
         return 2;
