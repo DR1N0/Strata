@@ -27,6 +27,17 @@ bool EntryBridge::resolve(uint64_t wire_id, std::string& tectonic_request_id) co
     return true;
 }
 
+bool EntryBridge::resolve_reverse(const std::string& tectonic_request_id, uint64_t& wire_id) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    for (const auto& kv : entries_) {
+        if (kv.second.tectonic_request_id == tectonic_request_id) {
+            wire_id = kv.first;
+            return true;
+        }
+    }
+    return false;
+}
+
 bool EntryBridge::record_token(uint64_t wire_id, int32_t token, std::vector<int32_t>& tokens_so_far) {
     std::lock_guard<std::mutex> lock(mu_);
     auto it = entries_.find(wire_id);
@@ -52,6 +63,7 @@ bool EntryBridge::tokens_so_far(uint64_t wire_id, std::vector<int32_t>& out) con
 
 void EntryBridge::release(uint64_t wire_id) {
     std::lock_guard<std::mutex> lock(mu_);
+    auto it = entries_.find(wire_id);
     entries_.erase(wire_id);
 }
 

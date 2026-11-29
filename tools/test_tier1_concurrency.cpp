@@ -98,8 +98,8 @@ void section_a() {
     check(signal_listener.listen_on(0, signal_port, err), "A: signal listener bound");
 
     StageWorkerConfig cfg;
-    cfg.worker_data_endpoint = "127.0.0.1:" + std::to_string(data_port);
-    cfg.worker_signal_endpoint = "127.0.0.1:" + std::to_string(signal_port);
+    cfg.worker_data_port = data_port;
+    cfg.worker_signal_port = signal_port;
     cfg.instance_id = "test-a";
     cfg.lo = 0;
     cfg.hi = 1;   // irrelevant to the fake compute below, just has to be consistent
@@ -232,8 +232,8 @@ void section_b() {
 
     EntryBridge bridge;
     StageWorkerConfig cfg;
-    cfg.worker_data_endpoint = "127.0.0.1:" + std::to_string(data_port);
-    cfg.worker_signal_endpoint = "127.0.0.1:" + std::to_string(signal_port);
+    cfg.worker_data_port = data_port;
+    cfg.worker_signal_port = signal_port;
     cfg.instance_id = "test-b";
     cfg.lo = 0;
     cfg.hi = 1;   // single-stage: owns the whole (fake) model
@@ -503,11 +503,11 @@ void section_d() {
     check(b_signal_l.listen_on(0, b_signal_p, err), "D: stage B signal listener bound");
 
     StageWorkerConfig cfg_a, cfg_b;
-    cfg_a.worker_data_endpoint = "127.0.0.1:" + std::to_string(a_data_p);
-    cfg_a.worker_signal_endpoint = "127.0.0.1:" + std::to_string(a_signal_p);
+    cfg_a.worker_data_port = a_data_p;
+    cfg_a.worker_signal_port = a_signal_p;
     cfg_a.instance_id = "stage-a"; cfg_a.lo = 0; cfg_a.hi = 1; cfg_a.batch = 2;
-    cfg_b.worker_data_endpoint = "127.0.0.1:" + std::to_string(b_data_p);
-    cfg_b.worker_signal_endpoint = "127.0.0.1:" + std::to_string(b_signal_p);
+    cfg_b.worker_data_port = b_data_p;
+    cfg_b.worker_signal_port = b_signal_p;
     cfg_b.instance_id = "stage-b"; cfg_b.lo = 1; cfg_b.hi = 2; cfg_b.batch = 2;
 
     struct Interval { std::string label; Clock::time_point start, end; };
@@ -706,6 +706,54 @@ void section_e() {
     check(zero_got.session_id == 0, "E: session_id 0 round-trips as 0, not some other default");
 }
 
+// ---- Section F: a cancel is resolved by the id it NAMES, not by whatever is current ---------------
+//
+// The signal thread's kCancel branch used to mark current_request_id's slot on the reasoning that an
+// interior stage cannot turn a Tectonic-level string id into this process's wire id. That reasoning is
+// false at entry, which owns the bridge holding exactly that mapping - and the failure mode is not a
+// missed cancel but a LEAKED one: the named request's slot is never marked, drain_cancelled_slots never
+// closes it, its bridge entry is never released, and at --batch 1 every later request is refused with
+// batch_full while the daemon's own counters read empty (measured 2026-11-29 on real hardware).
+//
+// Section C already covers resolve()'s forward direction. What it does not cover - and what this section
+// exists for - is resolve_reverse(), the mapping the fix depends on. Two admits, so "the request the
+// cancel names" and "the request admitted last" are genuinely different requests: a lookup that ignored
+// its argument (or scanned for the most recent entry) would still pass a single-request test.
+void section_f() {
+    std::fprintf(stderr, "[section F: a cancel resolves by the id it names, not by the newest entry]\n");
+    EntryBridge bridge;
+    uint64_t first = 0, second = 0;
+    // Capacity 2 on purpose: the whole point of the bug is that a cancel arrives while ANOTHER request
+    // is the current one, which at capacity 1 could not happen.
+    check(bridge.admit("cancel-me", 10, /*max_in_flight=*/2, /*session_id=*/0, first),
+         "F: first admit succeeds");
+    check(bridge.admit("still-running", 10, /*max_in_flight=*/2, /*session_id=*/0, second),
+         "F: second admit succeeds");
+    check(first != second, "F: the two requests got distinct wire ids");
+
+    // The fix's core: naming the OLDER request must return the OLDER wire id, not the newest.
+    uint64_t got = 0;
+    check(bridge.resolve_reverse("cancel-me", got) && got == first,
+         "F: resolve_reverse names the older request's own wire id, not the newest entry");
+    check(bridge.resolve_reverse("still-running", got) && got == second,
+         "F: resolve_reverse distinguishes the newer request too");
+
+    // An id that was never admitted must not resolve to anything - falling back to a wrong wire id here
+    // is exactly the bug (it would mark an innocent request's slot cancelled).
+    check(!bridge.resolve_reverse("never-admitted", got),
+         "F: resolve_reverse fails for an id that was never admitted");
+    check(!bridge.resolve_reverse("", got), "F: resolve_reverse fails for the empty id");
+
+    // And the consequence the fix is FOR: releasing by what the cancel resolved frees that request's
+    // entry, leaving the other one admitted. This is the state the leak prevented.
+    bridge.release(first);
+    check(bridge.in_flight() == 1, "F: releasing the cancelled request leaves the other one admitted");
+    std::string name;
+    check(!bridge.resolve(first, name), "F: the cancelled request's entry is gone");
+    check(bridge.resolve(second, name) && name == "still-running",
+         "F: the still-running request is untouched by the other's cancel");
+}
+
 }  // namespace
 
 int main() {
@@ -714,6 +762,7 @@ int main() {
     section_c();
     section_d();
     section_e();
+    section_f();
     std::fprintf(stderr, "\n%d checks, %d failed\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

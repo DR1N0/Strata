@@ -256,7 +256,7 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
     std::thread signal_thread;
     if (have_signal) {
         signal_thread = std::thread([&signal_link, &shutdown_requested, &link, &state_mu, &request_slot,
-                                     &slot_state, &current_request_id, &have_current]() {
+                                     &slot_state, &current_request_id, &have_current, &c]() {
             for (;;) {
                 core::SignalMessage msg;
                 std::string serr;
@@ -266,9 +266,34 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
                     return;
                 }
                 if (msg.kind == core::SignalMessage::Kind::kCancel) {
+                    // Mark the slot of the request the cancel NAMES, not whichever one happens to be
+                    // running. The earlier version used current_request_id here, on the reasoning
+                    // (recorded on that field) that an interior stage has no way to turn the signal's
+                    // Tectonic-level string id into this process's wire id. That reasoning is false on
+                    // the ENTRY stage, which owns the bridge that holds exactly that mapping - and
+                    // getting it wrong is not a missed cancel but a leaked one: the named request's
+                    // slot is never marked, drain_cancelled_slots never closes it, its bridge entry is
+                    // never released, and once entries_.size() reaches max_in_flight every later
+                    // request is refused with batch_full (measured 2026-11-29 on a batch-of-1 entry
+                    // stage: one abandoned request made the machine serve nothing, while the daemon's
+                    // counters read empty because it had already given the slot up on its own side).
+                    //
+                    // Interior stages still have no reverse mapping, so they keep the old meaning -
+                    // a cancel there is for the request this stage is computing, which is what
+                    // current_request_id records. The entry case is the one that must be exact,
+                    // because it is the one holding bridge entries against an admission limit.
+                    uint64_t rid = 0;
+                    bool have_rid = false;
+                    if (c.entry_bridge != nullptr && !msg.request_id.empty()) {
+                        have_rid = c.entry_bridge->resolve_reverse(msg.request_id, rid);
+                    }
                     std::lock_guard<std::mutex> lock(state_mu);
-                    if (have_current) {
-                        auto it = request_slot.find(current_request_id);
+                    if (!have_rid && have_current) {
+                        rid = current_request_id;
+                        have_rid = true;
+                    }
+                    if (have_rid) {
+                        auto it = request_slot.find(rid);
                         if (it != request_slot.end())
                             slot_state[(size_t) it->second].cancelled.store(true, std::memory_order_relaxed);
                     }

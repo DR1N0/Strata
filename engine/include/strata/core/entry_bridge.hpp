@@ -47,6 +47,17 @@ public:
     /// released, or never admitted - a protocol error upstream, not something to guess about here.
     bool resolve(uint64_t wire_id, std::string& tectonic_request_id) const;
 
+    /// The wire id this bridge minted for a Tectonic-level string id, or false if no live entry has it.
+    /// The reverse of resolve(), and needed because the two directions arrive from different places: a
+    /// client's cancel names the STRING id (control_wire.hpp's SignalMessage::request_id), while every
+    /// piece of per-request state this process keeps - the slot table, the bridge entry itself - is
+    /// keyed by the WIRE id. Without this, a cancel could only be applied to "whichever request is
+    /// running now", which is wrong the moment a cancel arrives for a request that is not the current
+    /// one, and leaks its entry against max_in_flight when it does (measured 2026-11-29: an abandoned
+    /// request held the only slot on a batch-of-1 entry stage, so every later request was refused with
+    /// batch_full while the daemon's own counters read empty).
+    bool resolve_reverse(const std::string& tectonic_request_id, uint64_t& wire_id) const;
+
     /// Records one more produced token for `wire_id`. `tokens_so_far` is set to the full completion so
     /// far, for a `done` message's `tokens[]`. Returns false once `max_new` has been reached by this call
     /// (the caller must then send `done` and call release() - see the EOS scope cut above for what this

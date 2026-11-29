@@ -143,7 +143,54 @@ Metal entry + PC HIP tail）下 `session_id` 全环非零一致的端到端复�
 admission copy，另见本文件/ROADMAP 相关条目）合并到同一轮，因为那轮机器资源本来就要占用，两个独
 立变量一起测比分两次测更省事，不是因为两者有依赖关系。
 
-## 维护规则
+## 2026-11-29（续）：被放弃的请求为什么占着 slot 30s 以上——`kCancel` 反查曾经不存在
+
+Tectonic 的 BACKLOG（"一个请求碰到不可达下游，会让 entry 把它的准入 slot 一直占着"）里，
+最后一件没有被解释的事是：客户端放弃了请求、cancel 也确实到达了引擎（引擎日志里有
+`cancelled request N (id) while idle`），但那个请求仍然占着本机引擎的 batch slot，导致后续
+请求要么被 `batch_full` 拒绝、要么在 `awaitDispatch` 的 30s 有界等待里饿死。
+
+**根因（`stage_worker.hpp` 的 signal 线程、`kCancel` 分支）**：旧代码把
+`current_request_id`——也就是"这个 stage 此刻正在算的那个请求"——的 slot 标成 cancelled，
+而不是 cancel **点名**的那个请求（`SignalMessage.request_id`，一个 Tectonic 侧的字符串 id）。
+在 entry 这一级这两者经常不是同一个：entry 已经把它那个请求的 prefill 做完、续帧发下去了，
+`current_request_id` 停在最近一个动过的 slot 上，而被放弃的那个请求的 slot 谁也没去标。
+
+`drain_cancelled_slots`（主循环 idle-wait 超时后调用，`if (!woke_for_frame && !drain_cancelled_slots())`）
+只清扫**被标记为 cancelled** 的 slot，把 `cancelled` 存进去的那个 slot 关掉、`release` 它的
+bridge entry。所以标错 slot 的后果不是"漏了一次 cancel"，而是**被放弃的那个请求的 slot 永远
+不会被关**：它的 bridge entry 也不会被释放。
+
+**为什么以前看不出来**：entry 的 bridge 上限就是引擎自报的 batch 数，而 mac 这台是 `capacity=1`。
+单 slot 不还 = 整台机器 servable 但一个请求都算不了。daemon 侧看不出异常，因为
+`generateManager` 是**另一张表**（`in_flight`），它在客户端断开时已经自行归还；两张表分叉，
+所以 `/status` 一路读起来是干净的。
+
+**修法**：`EntryBridge::resolve_reverse(tectonic_request_id → wire_id)`（`entry_bridge.cpp:30`，
+新增），signal 线程用它把 cancel 点名的字符串 id 翻成本进程的 wire id 再标 slot。interior
+stage 没有这张反查表（bridge 只存在于 entry），所以保留旧的 `current_request_id` 语义作为
+fallback——那里的 cancel 本来指的就是"这个 stage 正在算的请求"。
+
+**实测（2026-11-29 深夜，mac Metal entry `capacity=1` + pc，真模型）**：修前，一个被客户端
+放弃的请求（`g1`）在客户端已经断开之后仍然让 `/compute` 返回
+`503 {"code":"at_capacity","in_flight":["g1"]}`，持续到观测结束；期间另一个请求 30s 后
+`timed out waiting for a stage-0 candidate to free up`。引擎侧 `sample` 显示 0.0% CPU、主线程
+停在 `stage_worker_run` 的 `condition_variable::wait_until`（就是那个 50ms idle-wait），
+`EntryBridge` 诊断日志里该请求只有 `admit`、没有 `release`。
+
+**回归**：`tools/test_tier1_concurrency.cpp` 新增 Section F（85 checks, 0 failed）。两个 admit
+（capacity 2，这样"cancel 点名的"和"最近 admit 的"确实是两个不同请求）、对**较早**那个做
+`resolve_reverse`、按解析结果 `release`、断言另一个不受影响。**反向对照做过**：把
+`resolve_reverse` 改成恒返回 false（即复现修前的行为）后，Section F 恰好挂在那两条依赖该映射的
+检查上（85 checks, 2 failed）——所以这个用例真的在测这个修复，不是恰好同过。
+
+顺带修了同一个文件里一处**先前就坏了、与本次改动无关**的陈旧：它还在写
+`cfg.worker_data_endpoint`/`cfg.worker_signal_endpoint`，而 `StageWorkerConfig` 早已改成
+`worker_data_port`/`worker_signal_port`，于是这个测试此前**根本编译不过**——也就是说它记录的
+"64 checks / 75 checks 全过"是那次改动当时的口径，之后一直没有再跑。改成端口字段后
+Section A–E 全部恢复通过，它们是本次 Section F 之外的既有回归。
+
+
 
 1. **产品逻辑不进引擎。** runner、orch、编排、测试框架全部放 Tectonic。哪怕代码要贴着引擎写，
    宁可多一层接口。
