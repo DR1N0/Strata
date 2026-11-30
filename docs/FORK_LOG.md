@@ -34,6 +34,77 @@
 - [ ] `kBoundaryEnd` 同时承担"数据帧+完成标记"与"控制广播"，是否拆成 `End`/`Seal`——不做也能运行，清晰度问题，暂不处理。
 - [ ] `--serve`（非 split）在 `(split || n >= --short-read)` 条件下同样会走 `prompt_chunk`；2026-11-22 修复的 scratch 清零 bug 理论上同样影响它（见下面"2026-11-22"一节），尚未专门验证，也还没有一个断言"第二个请求开始时 scratch 已清零"的回归测试。
 
+## 2026-11-30：Metal arena 固定尺寸——不是我们的 bug，是 upstream 的，用 `STRATA_METAL_ARENA_GB` 绕过
+
+**这一节没有代码改动**，只有一条操作结论和它背后的证据，写在这里是因为它会让下一个读日志的人
+省掉一整轮排查。
+
+**现象**：Mac 上 stage [0,48) 的引擎启动后，arena 规划 17.3 GB，`available` 报 28.1 GB，却只填到
+**6.45 GB** 就打印 `the arena's fill stopped after 6.45 GB`，然后 3458 个 slot 里剩下 5886 个闲置。
+停止值总落在 3.22 / 4.84 / 6.45 三个数上（等差 1.61 GB）。
+
+**先排除的两条**（都证伪了，写下来免得再走）：
+- **不是"1.61 GB 的东西没释放"**。1.61 是填充步长：`stream.cpp` 的 `uint64_t step = 1536ull << 20`，
+  1536 MiB = 1.6106 GB，而 `filled` 只在整步边界上累加，所以停止值只能是步长的整数倍
+  （2×=3.2212、3×=4.8318、4×=6.4424）。格子来自步长，不是被占住的对象。prompt buffer 恒为
+  1.57 GB / 1032 slots，零方差，也不是它。
+- **不是 PLE 表把预算吃光**。PLE 是 `direct` 不是 `Mmap`（`generate.cpp:810` 默认 direct，
+  `:3352` 决定 mode；线上不带 `--ple-io`），所以 `ple_mapped = 0`，`arena_ple_reserve` 取默认 0.5 GB。
+
+**根因（upstream 的，不是我们的）**：Metal 流式 arena 在启动时按一次内存快照定尺寸
+（`metal/src/engine/arena_budget.h` 的 `arena_budget`），随后按 1.5 GB 步长填充，每步用
+`arena_grow` 重新问一次：
+
+```c
+inline bool arena_grow(const ArenaMem& m, double available_now, double step) {
+    if (m.arena_gb >= 0) return true;                                  // 显式设定：永远填
+    return available_now - step >= arena_keep(m) + arena_ple_reserve(m);
+}
+```
+
+`available_now` 来自 `arena_avail()` = `free + purgeable + min(inactive + speculative, file_backed)`，
+**不是** `vm_stat` 的 "available"（这也是为什么日志里 `available` 报 28 GB 而判据仍然拒绝）。
+填充本身让 `free` 下降，`free` 下降又让下一步更难通过——**填得越多越填不动**。
+
+**归属证据**：`arena_budget.h` 与 upstream `origin/main` **逐字节相同**（`git diff` 零行）；
+`window.cpp` 里 arena 相关只有我们加的埋点，没有一处改逻辑；`arena_grow` 在 upstream 也在 `:155`。
+与 `--serve` / `--tectonic` 也无关——`stream_arena` 在 `Window`（Metal 后端共用推理核心）里，
+触发条件只有 `stream_ && !st_->ready()`，两种模式的差异全在调度层。
+
+**upstream 已在处理，等它修**：
+- [issue #5645](https://github.com/Niko1221/Strata/issues/5645)「Proposal: Metal expert arena that
+  follows free memory」（2026-11-09，OPEN）描述的就是这个："The arena size is set at start and
+  ignores what other programs on the Mac need."
+- [PR #5647](https://github.com/Niko1221/Strata/pull/5647)（OPEN，未合并）是其参考实现，opt-in
+  开关 `STRATA_METAL_ARENA_ELASTIC=1`（默认关）。**本仓库没有这个变量**，即尚未取得该修复。
+- 相关但机制不同：[issue #7417](https://github.com/Niko1221/Strata/issues/7417)（2026-11-28，
+  OPEN）——`purge_device_allocations()` 后 macOS 记账未及时更新，arena budget 可能被低估约 5.93 GB。
+  同属"记账时序"这一类。
+
+**做法：不重写 arena 逻辑**，用 `arena_grow` 自带的逃生门——显式设 `STRATA_METAL_ARENA_GB`
+即短路整个判据（`arena_budget` 也一并短路，直接返回设定值）。
+
+**实测（2026-11-30，Mac，stage [0,48)，Qwen3.8-Flash-Next IQ3_XXS，真模型真生成）**：
+
+| | 不设 | `STRATA_METAL_ARENA_GB=16` |
+|---|---|---|
+| 规划 arena | 17.3 GB | 16.0 GB |
+| **实际填成** | **6.45 GB（提前停止）** | **16.00 GB（完整）** |
+| slots | 3458 | **8643** |
+| mlock | 未锁定（`stopped` 时跳过） | 16.0 GB 已锁定，427 ms |
+| 日志 | `fill stopped after 6.45 GB` | 无该行 |
+
+**注意显式设定会完整 mlock**：`stream.cpp` 只在 `!stopped` 时 wire，显式设定后不再 early-stop，
+所以整块 arena 被 `mlock`。这是**刻意的保护**——未锁定的 arena 在 GPU 空闲时会被 macOS 压缩，
+128 GB 的 M5 Max 因此 watchdog panic 过两次；但它意味着这块内存物理锁定，取值时要留够给 macOS。
+`STRATA_METAL_WIRE_ARENA=0` 可关（历史双机跑通时与 `ARENA_GB=8` 一起用过）。
+
+**本次附带加的三行埋点**（`window.cpp`，只为可观测性，不改逻辑）：启动时打印走了哪条专家驻留路径
+及原因（**两个分支都打印**——"静默的分支"与"没走到的分支"在日志上无法区分，这一轮有 46/73 次
+启动因为没有 arena 日志被误读成 arena 故障，实际是 `--mmap-experts` 关掉了 arena）；arena 构建的
+两个静默失败出口（`shrink_to()==0`/重试超限、`prompt_gemm_init` 失败）也各加一行。
+
+
 ## 2026-11-18：wire v4（`request_id`）与 entry bridge
 
 架构问题——"`gen`/`delta`/`done` 和跨 stage 的 `BoundaryFrame` 残差交换是什么关系"——确认为**方案 1**：`gen`/`delta`/`done` 只是 entry stage 自己的请求生命周期外壳，stage 间残差交换继续走 `BoundaryFrame` 不变（完整记录见 Tectonic 仓库 `docs/decisions/0005-wire-v4-request-id.md`）。

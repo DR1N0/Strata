@@ -776,6 +776,21 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     if (!f_.open(shard1, err)) return false;
     cx_ = std::make_unique<mtl::Context>();
     stream_ = ExpertStream::wanted(f_, *cx_);
+    // The one line that says which of the two expert-residency paths this process took, and why. Printed
+    // on BOTH branches on purpose: a silent branch is indistinguishable from a branch never reached, and
+    // that ambiguity cost an investigation on 2026-11-30 - the Mac ran with --mmap-experts (arena off) and,
+    // because nothing prints when no arena is built, the absence of arena lines was read as "the arena
+    // failed to fill". The reason separates three cases that otherwise look identical in a log:
+    // forced on, forced off, or auto.
+    {
+        const char* se = std::getenv("STRATA_METAL_STREAM");
+        std::string why;
+        if (se && std::string(se) == "1") why = "STRATA_METAL_STREAM=1";
+        else if (se && std::string(se) == "0") why = "STRATA_METAL_STREAM=0";
+        else why = "auto: the mapped weights do not fit the resident footprint cap";
+        std::fprintf(stderr, "strata metal window: expert residency: %s (%s)\n",
+                     stream_ ? "stream + resident arena" : "resident, no arena (experts read on demand)", why.c_str());
+    }
     g_f16_auto = f16_auto_for(f_.path, stream_);   // STRATA_METAL_F16 unset: a resident IQ3_S / Q2_0 pack takes the fp16 decode windows
     if (stream_) {
         // the model does not fit: the dense weights are read into memory below, the experts stream from the SSD
@@ -1884,13 +1899,24 @@ bool Window::stream_arena(std::string& err) {
         if (st_->make_arena(*cx_, (uint64_t) budget, prof, pg_on ? 576 : 64, err, minimal ? std::function<uint64_t()>() : recheck,
                             [&](uint64_t step) { return arena_grow(am, avail_now(), (double) step); }))
             break;
-        if (st_->shrink_to() == 0 || tries == 4) return false;
+        // Both exits below used to return false with nothing printed, so a startup that died here looked
+        // exactly like one that never reached this function. Say which, and with which numbers.
+        if (st_->shrink_to() == 0 || tries == 4) {
+            std::fprintf(stderr, "strata metal stream: expert arena could not be built: budget %.1f GB, shrink_to %.1f GB, "
+                                 "tries %d, last error: %s\n", budget / gb, st_->shrink_to() / gb, tries,
+                         err.empty() ? "(none reported)" : err.c_str());
+            return false;
+        }
         if ((double) st_->shrink_to() + 64.0 * (1 << 20) >= budget) minimal = true;   // no smaller layout than this one
         std::fprintf(stderr, "strata metal stream: less memory is free than when the arena was planned: %.1f -> %.1f GB\n",
                      budget / gb, st_->shrink_to() / gb);
         budget = (double) st_->shrink_to();
     }
-    if (pg_on && !prompt_gemm_init(err)) return false;
+    if (pg_on && !prompt_gemm_init(err)) {
+        std::fprintf(stderr, "strata metal stream: prompt gemm init failed after the arena was built: %s\n",
+                     err.empty() ? "(none reported)" : err.c_str());
+        return false;
+    }
     {   // what the process really holds now, against the plan and the cap (a number that disagrees is a bug in the count)
         const ProcMem pm1 = proc_mem();
         const double cap = footprint_cap(am);
