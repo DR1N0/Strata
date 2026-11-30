@@ -1253,9 +1253,11 @@ void usage() {
                  "  --pack DIR           the pack directory (default pack/full)\n"
                  "  --tokens LIST        the prompt as comma-separated token IDS (required)\n"
                  "  --tokens-file PATH   pretokenized prompt, commas or whitespace (alternative to --tokens)\n"
+#if !defined(STRATA_GPU_METAL)
                  "  --gpu LIST           run on these GPUs, comma-separated nvidia-smi/PCI indices (default: every\n"
                  "                       visible one); sets CUDA_VISIBLE_DEVICES/CUDA_DEVICE_ORDER inside the engine,\n"
                  "                       so a caller never has to export environment variables\n"
+#endif
                  "  --ple-gguf PATH      required PLE table (original second GGUF shard); with --native, the model's\n"
                  "                       shard that holds per_layer_token_embd.weight when not given\n"
                  "  --no-ple             explicit diagnostic ablation of the PLE layer\n"
@@ -1458,6 +1460,7 @@ void usage() {
                  "                       GPU via `moe_hit_grouped_s2`.  DEFAULT 0.  Measured at 4096 slots\n"
                  "                       with --expert-cache-per-layer: 54.4%% hits, CPU pool drain 19.1 -> 10.3\n"
                  "                       ms/token, -2.7 ms/token end to end.\n"
+#if !defined(STRATA_GPU_METAL)
                  "  --expert-cache-device1 N|auto  fill CUDA1 with N experts or as many as fit\n"
                  "  --expert-cache-device2 N|auto  fill CUDA2 with more experts\n"
                  "  --expert-cache-device3 N|auto  fill CUDA3 with more experts\n"
@@ -1472,6 +1475,7 @@ void usage() {
                  "  --peer-adapt-swaps N  peer cache swaps per adaptation step (default: --adapt-swaps)\n"
                  "  --peer-prefill-rows N  prompt rows per layer the peer computes (default half of chunk x top-k;\n"
                  "                       0 = the prompt path stays on the primary)\n"
+#endif
                  "  --expert-cache-per-layer  R4.2g: give each layer its OWN slots instead of letting the first\n"
                  "                       position take all of them.  The default policy fills in arrival order\n"
                  "                       from one shared counter, so 256 slots went to ~26 layers of position 0\n"
@@ -1542,7 +1546,20 @@ void usage() {
                  "                       whole round (the arena: copy-in only).  Not bit-exact run to run.  Without the flag,\n"
                  "                       the expert arena on one CUDA GPU (no --batch) starts blocking and tries it for a\n"
                  "                       while when the swaps hold the windows up, keeping it only if it is faster; 0 = the\n"
-                 "                       blocking tier always (also STRATA_ADAPT_ASYNC=0); 1 = always on.\n");
+                 "                       blocking tier always (also STRATA_ADAPT_ASYNC=0); 1 = always on.\n"
+                 "\n"
+                 "Tectonic (--tectonic): the network-driven stage mode.  A daemon starts the engine with these and\n"
+                 "the prompt arrives over the data port instead of --tokens, so --tokens/--tokens-file are not used.\n"
+                 "\n"
+                 "  --tectonic           run as one stage of a Tectonic cluster: the prompt and max_new arrive on the\n"
+                 "                       worker data port, not from the command line.  Requires the three below.\n"
+                 "  --layers LO,HI       the half-open layer range this process runs, e.g. 0,24 or 24,48.  Required in\n"
+                 "                       --tectonic mode: a nonzero LO is the non-entry stage, which has no other input\n"
+                 "                       source.  Without --tectonic, LO must be 0.\n"
+                 "  --worker-data-port P   port the daemon listens on for this engine's reverse data connection (loopback)\n"
+                 "  --worker-signal-port P port the daemon listens on for the second, signal-only connection (loopback)\n"
+                 "  --instance-id ID     this engine instance's id, so a stray process on a reused port is not mistaken\n"
+                 "                       for the one the daemon just started\n");
 }
 
 // --lookup-chain: the context's last tokens for the draft sources (at most 64), the MTP's pending drafts last
