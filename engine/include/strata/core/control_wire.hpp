@@ -74,15 +74,38 @@ bool control_recv_hello_reply(BoundarySocket& sock, std::string& err);
 bool control_send_ready(BoundarySocket& sock, std::string& err);
 
 /// Signal-connection messages. `cancel` names one request; `shutdown` carries the grace period the
-/// daemon is giving the process before it forces termination. Both are read from the signal connection
+/// daemon is giving the process before it forces termination; `ping` is the daemon's liveness probe,
+/// answered with `pong` carrying the status below. Both directions are read from the signal connection
 /// by whatever owns it (see stage_worker.hpp's signal_loop) and handed to the data loop as plain state,
 /// not acted on here - this file only knows the wire shape.
+///
+/// The two daemon-bound kinds (`pong`, `cancel_ack`) exist because the daemon could previously only
+/// observe that a message was written, never that the engine read it: an idle stage held its only slot
+/// until a 600 s socket timeout killed the process (2026-12-01), and /cancel reported `cancelled` without
+/// any way to tell "the engine stopped it" from "the engine had never heard of it".
 struct SignalMessage {
-    enum class Kind { kUnknown, kCancel, kShutdown } kind = Kind::kUnknown;
+    enum class Kind { kUnknown, kCancel, kShutdown, kPing } kind = Kind::kUnknown;
     std::string request_id;    // kCancel
     int64_t deadline_ms = 0;   // kShutdown
 };
 bool control_recv_signal(BoundarySocket& sock, SignalMessage& out, std::string& err);
+
+/// What a `pong` carries back: enough for the daemon to tell "alive and idle" from "alive and working"
+/// without asking the data connection, which cannot answer while it is blocked reading frames.
+struct PongStatus {
+    int slots_in_flight = 0;   ///< slots holding a request right now
+    int batch = 0;             ///< capacity this stage was started with
+    int64_t uptime_ms = 0;     ///< since the worker's own start
+    int64_t arena_filled_gb = 0;  ///< resident arena actually filled (0 when the arena was not built)
+    int64_t arena_planned_gb = 0; ///< what the fill planned, so 0 filled is distinguishable from no arena
+};
+bool control_send_pong(BoundarySocket& sock, const PongStatus& st, std::string& err);
+
+/// Answer to a `cancel`: `status` is "accepted" when this stage knew the request, "unknown" when it did
+/// not. The daemon needs the distinction because a cancel for a request this stage never started is a
+/// routing bug, not a completed stop.
+bool control_send_cancel_ack(BoundarySocket& sock, const std::string& request_id, const std::string& status,
+                             std::string& err);
 
 // ---- entry-stage request lifecycle (Tier 1, ADR 0005): gen / delta / done / error --------------------
 //

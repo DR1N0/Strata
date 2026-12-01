@@ -22,6 +22,9 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#if defined(__APPLE__)
+#include <unistd.h>   // getppid, for the parent watch
+#endif
 #include <vector>
 
 namespace strata::program {
@@ -101,18 +104,37 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
                              const StageWorkerReset& reset, const StageWorkerPrefill& prefill,
                              StageWorkerStats* stats, std::string& err) {
     using namespace core;
+    const auto worker_start = std::chrono::steady_clock::now();
+#if defined(__APPLE__)
+    // No PR_SET_PDEATHSIG on macOS: if the daemon dies, this process is reparented to launchd and would
+    // keep running forever. Linux gets the same guarantee from pdeathsig (Tectonic's childproc), Windows
+    // from the job object. Five seconds is the same order as the daemon's own restart backoff.
+    const pid_t parent_pid = ::getppid();
+    std::thread([parent_pid]() {
+        for (;;) {
+            std::this_thread::sleep_for(std::chrono::seconds(5));
+            if (::getppid() != parent_pid) {
+                std::fprintf(stderr, "worker: the daemon that started this process is gone; exiting
+");
+                std::fflush(stderr);
+                std::_Exit(1);
+            }
+        }
+    }).detach();
+#endif
     BoundarySocket link;
     // The socket timeout is the idle window, not the request's duration: a stage that has nothing to do yet must
     // sit still until the entry stage's prompt arrives. 120 s was measured to be too short on a 4K prompt (the
     // head's prefill alone is ~45 s and the tail had already given up), and a longer prompt is worse. The default
     // is now 10 minutes; STRATA_STAGE_IDLE_TIMEOUT_MS overrides it for a caller that wants a tighter leash.
-    int idle_ms = 600000;
-    if (const char* e = std::getenv("STRATA_STAGE_IDLE_TIMEOUT_MS")) {
-        const int v = std::atoi(e);
-        if (v > 0) idle_ms = v;
-    }
-    if (!link.connect_to("127.0.0.1", c.worker_data_port, idle_ms, err)) return false;
-    if (!link.set_timeouts(idle_ms, idle_ms, err)) return false;
+    // No socket idle timeout. A stage that has nothing to do yet must sit still until the entry
+    // stage's prompt arrives - that is the normal state of a tail stage, not a fault, and a timeout
+    // that fires on it kills a resident engine that docs/design/engine.md says must outlive a request.
+    // The daemon now owns liveness (kPing/kPong on the signal connection, Tectonic 2026-12-01); a
+    // connection whose peer is gone cannot happen silently, because the daemon is the peer and it is
+    // also what kills this process when it exits (see the parent watch below).
+    const int connect_ms = 10000;   // establishing the link still has a budget; waiting on it does not
+    if (!link.connect_to("127.0.0.1", c.worker_data_port, connect_ms, err)) return false;
     std::fprintf(stderr, "worker: linked to the daemon's data port 127.0.0.1:%d, layers [%lld,%lld)\n",
                  c.worker_data_port, (long long) c.lo, (long long) c.hi);
 
@@ -132,8 +154,7 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
     core::BoundarySocket signal_link;
     bool have_signal = false;
     if (c.worker_signal_port > 0) {
-        if (!signal_link.connect_to("127.0.0.1", c.worker_signal_port, idle_ms, err)) return false;
-        if (!signal_link.set_timeouts(idle_ms, idle_ms, err)) return false;
+        if (!signal_link.connect_to("127.0.0.1", c.worker_signal_port, connect_ms, err)) return false;
         if (!core::control_send_hello(signal_link, hello, err)) return false;
         if (!core::control_recv_hello_reply(signal_link, err)) return false;
         have_signal = true;
@@ -256,7 +277,7 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
     std::thread signal_thread;
     if (have_signal) {
         signal_thread = std::thread([&signal_link, &shutdown_requested, &link, &state_mu, &request_slot,
-                                     &slot_state, &current_request_id, &have_current, &c]() {
+                                     &slot_state, &current_request_id, &have_current, &c, &worker_start]() {
             for (;;) {
                 core::SignalMessage msg;
                 std::string serr;
@@ -264,6 +285,25 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
                     // The signal connection closing or erroring ends this thread quietly: the main loop's
                     // own data-connection failure (if any) is what stage_worker_run reports, not this one.
                     return;
+                }
+                if (msg.kind == core::SignalMessage::Kind::kPing) {
+                    // The daemon's liveness probe. Answering it is the whole point: "the process exists"
+                    // and "the stage loop is turning" are different facts, and only the second one says
+                    // this worker can serve. The status travels back in the same frame so a probe and a
+                    // status read are one round trip (2026-12-01).
+                    core::PongStatus st;
+                    st.batch = c.batch;
+                    st.uptime_ms = (int64_t) std::chrono::duration_cast<std::chrono::milliseconds>(
+                                        std::chrono::steady_clock::now() - worker_start).count();
+                    {
+                        std::lock_guard<std::mutex> lock(state_mu);
+                        st.slots_in_flight = (int) request_slot.size();
+                    }
+                    // The arena is not visible from here (it belongs to the compute backend), so these
+                    // stay zero until a backend reports them: planned=0 means "not asked", not "empty".
+                    std::string perr;
+                    if (!core::control_send_pong(signal_link, st, perr)) return;
+                    continue;
                 }
                 if (msg.kind == core::SignalMessage::Kind::kCancel) {
                     // Mark the slot of the request the cancel NAMES, not whichever one happens to be
@@ -292,11 +332,20 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
                         rid = current_request_id;
                         have_rid = true;
                     }
+                    bool known = false;
                     if (have_rid) {
                         auto it = request_slot.find(rid);
-                        if (it != request_slot.end())
+                        if (it != request_slot.end()) {
                             slot_state[(size_t) it->second].cancelled.store(true, std::memory_order_relaxed);
+                            known = true;
+                        }
                     }
+                    // Tell the daemon whether this stage knew the request. Without it /cancel can only
+                    // report "the message was written", and a cancel for an id this stage never started
+                    // (a routing bug) looks identical to a completed stop (2026-12-01).
+                    std::string aerr;
+                    if (!core::control_send_cancel_ack(signal_link, msg.request_id, known ? "accepted" : "unknown", aerr))
+                        return;
                 } else if (msg.kind == core::SignalMessage::Kind::kShutdown) {
                     shutdown_requested.store(true, std::memory_order_relaxed);
                     link.close();   // unblocks the reader thread's blocking recv_frame

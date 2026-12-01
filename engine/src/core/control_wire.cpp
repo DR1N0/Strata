@@ -156,9 +156,33 @@ bool control_recv_signal(BoundarySocket& sock, SignalMessage& out, std::string& 
         out.deadline_ms = j.value("deadline_ms", int64_t(0));
         return true;
     }
+    if (type == "ping") {
+        out.kind = SignalMessage::Kind::kPing;
+        return true;
+    }
     err = "control: unexpected signal-connection message " +
           (type.empty() ? std::string("(no type)") : type);
     return false;
+}
+
+bool control_send_pong(BoundarySocket& sock, const PongStatus& st, std::string& err) {
+    json j;
+    j["type"] = "pong";
+    j["slots_in_flight"] = st.slots_in_flight;
+    j["batch"] = st.batch;
+    j["uptime_ms"] = st.uptime_ms;
+    j["arena_filled_gb"] = st.arena_filled_gb;
+    j["arena_planned_gb"] = st.arena_planned_gb;
+    return send_json(sock, j, err);
+}
+
+bool control_send_cancel_ack(BoundarySocket& sock, const std::string& request_id, const std::string& status,
+                             std::string& err) {
+    json j;
+    j["type"] = "cancel_ack";
+    j["request_id"] = request_id;
+    j["status"] = status;
+    return send_json(sock, j, err);
 }
 
 bool control_send_gen(BoundarySocket& sock, const GenFields& f, std::string& err) {
