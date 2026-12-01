@@ -505,6 +505,16 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
     // self-feed: the old (Tier 1) order starved new admissions behind an already-resident slot's decode
     // loop for as long as that slot stayed busy - found by writing this round's test, not predicted
     // (docs/FORK_LOG.md's 2026-11-19 section).
+    // A frame this stage cannot use is the UPSTREAM's problem: drop it and keep serving. Killing the
+    // process over a malformed frame takes every other request in flight with it, and a stage has no way
+    // to resynchronise a peer by dying - the peer just reconnects and sends again. The one thing that is
+    // still fatal is a transport failure (send/recv returning an error), which means the peer is gone.
+    auto drop_frame = [&](const char* why) {
+        std::fprintf(stderr, "worker: dropped an unusable frame from the upstream: %s (lo=%lld hi=%lld)\n", why,
+                     (long long) c.lo, (long long) c.hi);
+        std::fflush(stderr);
+    };
+
     std::vector<BoundaryFrame> pending;
     for (;;) {
         BoundaryFrame in;
@@ -517,15 +527,21 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
                 incoming.pop_front();
                 lock.unlock();
                 if (looks_like_boundary_frame(bytes)) {
-                    if (!boundary_deserialize(bytes.data(), bytes.size(), in, err)) return false;
+                    if (!boundary_deserialize(bytes.data(), bytes.size(), in, err)) {
+                        drop_frame(err.c_str());
+                        continue;
+                    }
                     have_in = true;
                 } else if (c.entry_bridge == nullptr) {
-                    err = "worker: non-bridged stage received a non-BoundaryFrame message";
-                    return false;
+                    drop_frame("not a BoundaryFrame, and this stage has no bridge to read JSON from");
+                    continue;
                 } else {
                     GenFields gf;
                     std::string type;
-                    if (!control_parse_gen(bytes, gf, type, err)) return false;
+                    if (!control_parse_gen(bytes, gf, type, err)) {
+                        drop_frame(err.c_str());
+                        continue;
+                    }
                     if (gf.tokens.empty()) {
                         if (!control_send_error(link, gf.request_id, "invalid_request", "gen with no tokens", err))
                             return false;
@@ -629,7 +645,10 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
                     have_current = true;
                 }
             }
-            if (slot < 0) { err = "worker: no free slot for a new request (kBoundaryRequest)"; return false; }
+            if (slot < 0) {
+                drop_frame("no free slot for a new request (kBoundaryRequest)");
+                continue;
+            }
             if (stats) ++stats->requests;
             if (reset && !reset(slot, err)) return false;
             continue;
@@ -653,7 +672,8 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
             if (st != nullptr) {
                 const BoundaryTensor* r = in.find("R");
                 if (r == nullptr || r->rows != in.rows || r->elems_per_row <= 0) {
-                    err = "worker: a prompt chunk frame carries no usable R"; return false;
+                    drop_frame("a prompt chunk frame carries no usable R");
+                    continue;
                 }
                 if (st->pf_elems == 0) st->pf_elems = r->elems_per_row;
                 st->pf_rows.insert(st->pf_rows.end(), r->host, r->host + r->floats());
@@ -701,14 +721,20 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
                         have_current = true;
                     }
                 }
-                if (slot < 0) { err = "worker: no free slot for a new request (whole-prompt)"; return false; }
+                if (slot < 0) {
+                    drop_frame("no free slot for a new request (whole-prompt)");
+                    continue;
+                }
                 if (stats) ++stats->requests;
                 if (reset && !reset(slot, err)) return false;
             } else {
                 std::lock_guard<std::mutex> lock(state_mu);
                 slot = find_slot(in.request_id);
             }
-            if (slot < 0) { err = "worker: a prompt frame continues a request this stage never started"; return false; }
+            if (slot < 0) {
+                drop_frame("a prompt frame continues a request this stage never started");
+                continue;
+            }
             auto emit = [&](BoundaryFrame& f) {
                 // kBoundaryRequest (the accumulation header a split prefill sends once, before any rows) is the
                 // one kind this prompt path emits itself rather than defaulting - everything else is the same
@@ -770,7 +796,10 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
             }
             continue;
         }
-        if (in.rows != 1) { err = "worker: one position per frame"; return false; }
+        if (in.rows != 1) {
+            drop_frame("a decode frame carried more than one position");
+            continue;
+        }
         int slot = -1;
         if (in.pos0 == 0) {                       // position 0 is where a request begins
             {
