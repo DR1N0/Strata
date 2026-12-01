@@ -114,8 +114,7 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
         for (;;) {
             std::this_thread::sleep_for(std::chrono::seconds(5));
             if (::getppid() != parent_pid) {
-                std::fprintf(stderr, "worker: the daemon that started this process is gone; exiting
-");
+                std::fprintf(stderr, "worker: the daemon that started this process is gone; exiting\n");
                 std::fflush(stderr);
                 std::_Exit(1);
             }
