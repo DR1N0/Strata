@@ -24237,7 +24237,8 @@ int main(int argc, char** argv) {
         std::vector<bool> slot_primed((size_t) n_slots, false);
         const int64_t stage_hc_n = (int64_t) g.hc * g.n_embd;
         auto prefill_stage = [&](int slot, const int32_t* tokens, int64_t n, int64_t pos0, const float* hand_rows,
-                                 int64_t hand_elems, const strata::program::StageWorkerEmit& emit,
+                                 int64_t hand_elems, const std::atomic<bool>* cancelled,
+                                 const strata::program::StageWorkerEmit& emit,
                                  std::string& pe) -> bool {
             // prefill always runs on the shared solo Prefill/ss - see its declaration comment
             strata::prefill::Prefill& pf = stage_prefill;
@@ -24267,6 +24268,14 @@ int main(int argc, char** argv) {
             // ONE FRAME PER CHUNK, CUT SMALLER IF NEEDED. Prefill wants chunks big enough that its per-chunk cost
             // disappears; the wire wants frames small enough for the peer to buffer. Those are different limits.
             pf.on_chunk = [&](const float* R_rows, int64_t T, int64_t p0, std::string& e) -> bool {
+                // Between chunks is the only place a cancel can be acted on without tearing down the
+                // compute kernel mid-flight: one prompt chunk is the natural unit of work here, and a
+                // request whose caller is gone should stop at the next boundary rather than after the
+                // whole prompt. "cancelled" is the sentinel stage_worker treats as a clean stop.
+                if (cancelled != nullptr && cancelled->load(std::memory_order_relaxed)) {
+                    e = "cancelled";
+                    return false;
+                }
                 if (std::getenv("TECTONIC_DEBUG_SLOT_COPY")) {
                     std::vector<float> host((size_t) T * (size_t) stage_hc_n);
                     if (cudaMemcpy(host.data(), R_rows, host.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess) {

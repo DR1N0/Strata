@@ -97,8 +97,13 @@ using StageWorkerReset = std::function<bool(int slot, std::string&)>;
 using StageWorkerEmit = std::function<bool(core::BoundaryFrame&)>;
 // `hand_rows` is null for the entry stage, which owns the embedding; every other stage is handed the prompt's whole
 // row tensor, one row per token, in the same order.
+/// `cancelled` is this slot's own cancel flag (it is the same atomic the signal thread sets). The engine
+/// checks it between prompt chunks: without it a cancel that arrives during prefill is recorded and then
+/// ignored until the whole prompt has been computed, so a request the caller abandoned still burns its
+/// entire prefill on every stage (measured 2026-12-01: 13 x 26 MB frames pushed after the client was gone).
 using StageWorkerPrefill = std::function<bool(int slot, const int32_t* tokens, int64_t n, int64_t pos0,
                                               const float* hand_rows, int64_t hand_elems,
+                                              const std::atomic<bool>* cancelled,
                                               const StageWorkerEmit& emit, std::string& err)>;
 inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerCompute& compute,
                              const StageWorkerReset& reset, const StageWorkerPrefill& prefill,
@@ -687,7 +692,8 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
                 const auto t0 = std::chrono::steady_clock::now();
                 const StageWorkerEmit no_emit = [](BoundaryFrame&) { return true; };
                 const bool ok =
-                    prefill(slot, st->pf_tokens.data(), st->pf_n, 0, st->pf_rows.data(), st->pf_elems, no_emit, err);
+                    prefill(slot, st->pf_tokens.data(), st->pf_n, 0, st->pf_rows.data(), st->pf_elems,
+                            &slot_state[(size_t) slot].cancelled, no_emit, err);
                 if (stats) {
                     stats->prefill_ms +=
                         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -746,13 +752,30 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
                 return send(f);
             };
             const auto t_prefill = std::chrono::steady_clock::now();
-            const bool prefill_ok = prefill(slot, in.next_token.data(), in.rows, in.pos0, nullptr, 0, emit, err);
+            const bool prefill_ok = prefill(slot, in.next_token.data(), in.rows, in.pos0, nullptr, 0,
+                                            &slot_state[(size_t) slot].cancelled, emit, err);
             if (debug_wire) {
                 std::fprintf(stderr, "[wire-debug lo=%lld hi=%lld] prefill() call site returned ok=%d err=%s\n",
                              (long long) c.lo, (long long) c.hi, (int) prefill_ok, err.c_str());
                 std::fflush(stderr);
             }
-            if (!prefill_ok) return false;
+            if (!prefill_ok) {
+                if (err == "cancelled") {
+                    // The upstream abandoned this request mid-prefill. Stop this slot, free it, and keep
+                    // the engine - dying here would take every other in-flight request with it.
+                    std::fprintf(stderr, "worker: prefill of request_id=%llu stopped early (cancelled)\n",
+                                 (unsigned long long) in.request_id);
+                    std::fflush(stderr);
+                    {
+                        std::lock_guard<std::mutex> lock(state_mu);
+                        release_slot(in.request_id);
+                    }
+                    forget_cancelled(in.request_id);
+                    err.clear();
+                    continue;
+                }
+                return false;
+            }
             if (stats) {
                 stats->positions += in.rows;
                 stats->prompt_positions += in.rows;
