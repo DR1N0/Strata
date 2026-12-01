@@ -24310,7 +24310,16 @@ int main(int argc, char** argv) {
                 }
                 return true;
             };
+            // The finer half of the cancel, and the same hook --serve uses (generate.cpp:16168 sets it
+            // from its STDIN stop flag): Prefill::run checks should_stop between layers, so a cancel
+            // takes effect at the next layer boundary instead of the next chunk boundary. With 48
+            // layers a chunk is ~30 s, and a layer is well under a second - that is the difference
+            // between stopping in 4 s and stopping in 30 s.
+            pf.should_stop = [cancelled]() {
+                return cancelled != nullptr && cancelled->load(std::memory_order_relaxed);
+            };
             const bool ok = pf.run(toks.data(), n, pos0, pe);
+            pf.should_stop = nullptr;
             pf.on_chunk = nullptr;
             const auto& ps = pf.stats();
             *experts_out += ps.experts_streamed;
