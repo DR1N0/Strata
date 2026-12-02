@@ -10,6 +10,7 @@
 #include "strata/core/boundary_wire.hpp"
 #include "strata/core/control_wire.hpp"
 #include "strata/core/entry_bridge.hpp"
+#include "prefix_resume_barrier.hpp"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -68,6 +69,10 @@ struct StageWorkerConfig {
     // this slot; false may mean a partial restore and still requires reset. Real engines do not
     // configure it yet. The control response does not itself authorize computation.
     std::function<bool(int slot, const core::BoundaryFrame&, const std::atomic<bool>&)> prefix_restore;
+    // Test-only head policy: provide one candidate position on a pinned two-stage path.
+    std::function<int64_t(const core::GenFields&)> prefix_candidate;
+    int64_t prefix_tail_hi = 0;
+    uint64_t prefix_model_fingerprint = 0;
     std::chrono::milliseconds prefix_lease{5000};
 };
 // Per-stage accounting for the whole session. The agent reads request k's own cost from the difference between
@@ -346,7 +351,7 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
                         have_rid = c.entry_bridge->resolve_reverse(msg.request_id, rid);
                     }
                     std::lock_guard<std::mutex> lock(state_mu);
-                    if (!have_rid && have_current) {
+                    if (!have_rid && have_current && !c.prefix_candidate) {
                         rid = current_request_id;
                         have_rid = true;
                     }
@@ -569,7 +574,120 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
         prepared.reset();
         return true;
     };
+    std::vector<BoundaryFrame> pending;
+    auto queue_gen = [&](const GenFields& gf, uint64_t rid, int64_t resume_at) {
+        // Prefill the prefix/suffix up to (but never including) the final input token. The
+        // verifier consumes that token as its first sample-bearing position, cold or warm.
+        const int64_t last = (int64_t) gf.tokens.size() - 1;
+        if (resume_at < last) {
+            BoundaryFrame prompt;
+            prompt.kind = kBoundaryPrompt;
+            prompt.request_id = rid;
+            prompt.session_id = gf.session_id;
+            prompt.pos0 = resume_at;
+            prompt.rows = last - resume_at;
+            prompt.next_token.assign(gf.tokens.begin() + resume_at, gf.tokens.end() - 1);
+            pending.push_back(std::move(prompt));
+        }
+        BoundaryFrame first;
+        first.kind = kBoundaryRows;
+        first.request_id = rid;
+        first.session_id = gf.session_id;
+        first.pos0 = last;
+        first.rows = 1;
+        first.next_token.assign(1, gf.tokens.back());
+        pending.push_back(std::move(first));
+    };
+
+    const bool prefix_head = c.lo == 0 && c.batch == 1 && c.entry_bridge && c.prefix_candidate &&
+                             c.prefix_restore && c.prefix_tail_hi > c.hi && !c.instance_id.empty() && reset && prefill;
+    using PrefixClock = PrefixResumeBarrier::Clock;
+    using PrefixAction = PrefixResumeBarrier::Action;
+    struct HeadPrefix {
+        GenFields gen;
+        BoundaryFrame proposal;
+        int slot;
+        PrefixResumeBarrier barrier;
+        bool reset_sent = false;
+        bool cancelled = false;
+    };
+    std::optional<HeadPrefix> head;
+    auto prepare_reset = [&]() -> bool {
+        if (head->reset_sent) return true;
+        if (!reset(head->slot, err)) return false;
+        BoundaryFrame message = head->proposal;
+        message.kind = kBoundaryPrefixReset;
+        message.pos0 = 0;
+        message.rows = 1;
+        message.next_token = {-1};
+        head->reset_sent = true;
+        return send(message);
+    };
+    auto fail_prefix_head = [&](const char* code, const char* text) -> bool {
+        const auto rid = head->proposal.request_id;
+        if (!control_send_error(link, head->gen.request_id, code, text, err)) return false;
+        c.entry_bridge->release(rid);
+        remember_cancelled(rid);
+        {
+            std::lock_guard<std::mutex> state_lock(state_mu);
+            release_slot(rid);
+        }
+        head.reset();
+        return true;
+    };
+    auto poll_prefix_head = [&]() -> bool {
+        if (!head) return true;
+        if (head->barrier.tick(PrefixClock::now()) == PrefixAction::fail) {
+            if (!fail_prefix_head("prefix_unavailable", "prefix preparation or reset did not complete")) return false;
+            // Do not admit another request on a path that has not confirmed cleanup.
+            err = "worker: timed out waiting for prefix cleanup";
+            return false;
+        }
+        if (!head->cancelled && slot_state[(size_t) head->slot].cancelled.load(std::memory_order_relaxed)) {
+            head->cancelled = true;
+            if (!prepare_reset()) return false;
+        }
+        return true;
+    };
     auto handle_prefix_control = [&](BoundaryFrame& frame) -> bool {
+        if (prefix_head) {
+            if (!head) return true; // delayed control after a terminal decision
+            if (!poll_prefix_head()) return false;
+            const auto& original = head->proposal;
+            if (head->cancelled) {
+                if (frame.kind == kBoundaryPrefixReset && frame.layer_begin == c.hi && frame.layer_end == c.prefix_tail_hi &&
+                    frame.request_id == original.request_id && frame.session_id == original.session_id &&
+                    frame.model_fingerprint == original.model_fingerprint && frame.prefix_origin == original.prefix_origin)
+                    return fail_prefix_head("cancelled", "request cancelled");
+                return true;
+            }
+            switch (head->barrier.returned(frame, PrefixClock::now())) {
+            case PrefixAction::reset_path:
+                return prepare_reset();
+            case PrefixAction::start_cold:
+                queue_gen(head->gen, original.request_id, 0);
+                head.reset();
+                return true;
+            case PrefixAction::start_suffix: {
+                BoundaryFrame start = original;
+                start.kind = kBoundaryPrefixStart;
+                if (!send(start)) return false;
+                // This flag selects solo prefill even if only one suffix row remains.
+                auto& slot = slot_state[(size_t) head->slot];
+                slot.prefix_next_pos = original.pos0;
+                slot.prefix_session = original.session_id;
+                queue_gen(head->gen, original.request_id, original.pos0);
+                head.reset();
+                return true;
+            }
+            case PrefixAction::fail:
+                if (!fail_prefix_head("prefix_unavailable", "prefix confirmation arrived too late")) return false;
+                err = "worker: timed out waiting for prefix confirmation";
+                return false;
+            default:
+                return true;
+            }
+        }
         if (!prefix_receiver || frame.layer_begin != 0 || frame.layer_end != c.lo) {
             drop_frame("unexpected prefix control frame");
             return true;
@@ -629,8 +747,8 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
         return send(frame);
     };
 
-    std::vector<BoundaryFrame> pending;
     for (;;) {
+        if (!poll_prefix_head()) return false;
         if (prepared && (slot_state[(size_t) prepared->slot].cancelled.load(std::memory_order_relaxed) ||
                          std::chrono::steady_clock::now() >= prepared->expires) && !reset_prefix()) return false;
         BoundaryFrame in;
@@ -651,7 +769,7 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
                         if (!handle_prefix_control(in)) return false;
                         continue;
                     }
-                    if (prepared) {
+                    if (prepared || head) {
                         // Neither a proposal nor its echo authorizes a data frame before Start.
                         drop_frame("computation while a prefix attempt is prepared");
                         continue;
@@ -665,7 +783,9 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
                         }
                         if (slot >= 0) {
                             auto& st = slot_state[(size_t) slot];
-                            if (st.prefix_next_pos >= 0 && (in.session_id != st.prefix_session ||
+                            const bool supported_kind = in.kind == kBoundaryRequest || in.kind == kBoundaryPrompt ||
+                                                        in.kind == kBoundaryRows || in.kind == kBoundaryEnd;
+                            if (st.prefix_next_pos >= 0 && (!supported_kind || in.session_id != st.prefix_session ||
                                 (in.kind != kBoundaryEnd && in.pos0 != st.prefix_next_pos) ||
                                 (in.kind == kBoundaryRows && st.pf_n >= 0) ||
                                 (in.kind == kBoundaryPrompt && st.pf_n < 0))) {
@@ -695,51 +815,47 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
                             if (!control_send_error(link, gf.request_id, "batch_full", "no free slot for a new request",
                                                     err)) return false;
                         } else {
-                            // Tectonic: "the token loop starts at the last prompt position, whose prediction
-                            // is the first generated token" (generate.cpp's own plan v0.3 P5 comment) - the
-                            // entry stage's non-bridged path already relies on this split, so the bridge has
-                            // to reproduce it rather than hand every prompt token to prefill() as one span.
-                            // Not kBoundaryRequest for the prefill-shaped part: that kind means "an upstream
-                            // is about to hand me tensor chunks", a non-entry stage's protocol - the entry
-                            // stage owns the embedding and calls prefill() directly from token ids, the same
-                            // shape a real multi-row prompt frame already uses.
-                            const size_t n = gf.tokens.size();
-                            const int64_t last_token = gf.tokens.back();
-                            if (n > 2) {
-                                BoundaryFrame prompt_part;
-                                prompt_part.kind = kBoundaryPrompt;
-                                prompt_part.request_id = wire_id;
-                                prompt_part.session_id = gf.session_id;
-                                prompt_part.pos0 = 0;
-                                prompt_part.rows = (int64_t) (n - 1);
-                                prompt_part.next_token.assign(gf.tokens.begin(), gf.tokens.end() - 1);
-                                pending.push_back(std::move(prompt_part));
-                            } else if (n == 2) {
-                                // Too short for the chunked prefill path (it requires rows > 1): run position
-                                // 0 through the generic per-position path instead, same as a real one-token
-                                // prompt would, just not reported as a delta (kBoundaryPrompt, not
-                                // kBoundaryRows - see the per-position branch's delta-emission check).
-                                BoundaryFrame prompt_part;
-                                prompt_part.kind = kBoundaryPrompt;
-                                prompt_part.request_id = wire_id;
-                                prompt_part.session_id = gf.session_id;
-                                prompt_part.pos0 = 0;
-                                prompt_part.rows = 1;
-                                prompt_part.next_token.assign(1, gf.tokens[0]);
-                                pending.push_back(std::move(prompt_part));
+                            const int64_t resume_at = prefix_head && !gf.frontend_instance_id.empty() ?
+                                                      c.prefix_candidate(gf) : 0;
+                            if (resume_at > 0 && resume_at < (int64_t) gf.tokens.size() &&
+                                resume_at <= kBoundaryMaxFrameRows) {
+                                BoundaryFrame proposal;
+                                proposal.kind = kBoundaryPrefixPrepare;
+                                proposal.request_id = wire_id;
+                                proposal.session_id = gf.session_id;
+                                proposal.prefix_origin = c.instance_id;
+                                proposal.model_fingerprint = c.prefix_model_fingerprint;
+                                proposal.layer_begin = c.lo;
+                                proposal.layer_end = c.hi;
+                                proposal.pos0 = proposal.rows = resume_at;
+                                proposal.next_token.assign(gf.tokens.begin(), gf.tokens.begin() + resume_at);
+                                int slot;
+                                {
+                                    std::lock_guard<std::mutex> state_lock(state_mu);
+                                    slot = ensure_slot(wire_id);
+                                }
+                                if (slot < 0) { err = "worker: no slot for prefix preparation"; return false; }
+                                const auto deadline = PrefixClock::now() + c.prefix_lease;
+                                const auto& cancelled = slot_state[(size_t) slot].cancelled;
+                                if (c.prefix_restore(slot, proposal, cancelled)) {
+                                    head.emplace(HeadPrefix{std::move(gf), proposal, slot,
+                                                 PrefixResumeBarrier(proposal, c.hi, c.prefix_tail_hi, deadline)});
+                                    if (!send(proposal)) return false;
+                                } else {
+                                    if (!reset(slot, err)) return false;
+                                    if (cancelled.load(std::memory_order_relaxed)) {
+                                        if (!control_send_error(link, gf.request_id, "cancelled", "request cancelled", err))
+                                            return false;
+                                        c.entry_bridge->release(wire_id);
+                                        std::lock_guard<std::mutex> state_lock(state_mu);
+                                        release_slot(wire_id);
+                                    } else {
+                                        queue_gen(gf, wire_id, 0);
+                                    }
+                                }
+                            } else {
+                                queue_gen(gf, wire_id, 0);
                             }
-                            // The last prompt token is tagged kBoundaryRows, not kBoundaryPrompt: positionally
-                            // it is still part of the prompt, but its OUTPUT is the first token the client
-                            // sees, so it must take the decode (delta-worthy) path. (n == 1: this is the only
-                            // frame, at pos0 0, exactly a one-token prompt's existing behaviour.)
-                            BoundaryFrame first_decode;
-                            first_decode.kind = kBoundaryRows;
-                            first_decode.request_id = wire_id;
-                            first_decode.session_id = gf.session_id;
-                            first_decode.pos0 = (int64_t) (n - 1);
-                            first_decode.rows = 1;
-                            first_decode.next_token.assign(1, (int32_t) last_token);
-                            pending.push_back(std::move(first_decode));
                         }
                     }
                 }
@@ -774,7 +890,7 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
             lock.unlock();
             // Prepared slots have a separate reset contract. The normal drain would release
             // the slot without clearing a partially restored backend state.
-            if (!woke_for_frame && !prepared && !drain_cancelled_slots()) return false;
+            if (!woke_for_frame && !prepared && !head && !drain_cancelled_slots()) return false;
             continue;   // something is in `incoming` now - the opportunistic check above picks it up
         }
         if (prefill && in.kind == kBoundaryRequest) {
@@ -867,7 +983,7 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
             }
         }
         // A prompt frame carries the whole prompt, so the chunking is the engine's rather than the wire's.
-        if (prefill && in.kind == kBoundaryPrompt && in.rows > 1) {
+        if (prefill && in.kind == kBoundaryPrompt && (in.rows > 1 || (prefix_head && in.pos0 > 0))) {
             int slot = -1;
             if (in.pos0 == 0) {
                 {
@@ -897,6 +1013,7 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
                 // one kind this prompt path emits itself rather than defaulting - everything else is the same
                 // prompt rows, chunk by chunk.
                 if (f.kind != kBoundaryRequest) f.kind = kBoundaryPrompt;
+                else if (prefix_head && in.pos0 > 0) f.pos0 = in.pos0;
                 f.request_id = in.request_id;
                 f.session_id = in.session_id;
                 f.layer_begin = c.lo;
