@@ -885,6 +885,148 @@ void section_g() {
     check(invalid.tick(now) == Action::fail, "G: malformed proposal never authorizes an attempt");
 }
 
+// ---- Section H: downstream preparation over the real worker socket -------------------------------
+
+void section_h() {
+    std::fprintf(stderr, "[section H: downstream prefix reservation]\n");
+    BoundarySocket data_listener, signal_listener;
+    int data_port = 0, signal_port = 0;
+    std::string err;
+    check(data_listener.listen_on(0, data_port, err), "H: data listener bound");
+    check(signal_listener.listen_on(0, signal_port, err), "H: signal listener bound");
+    StageWorkerConfig cfg;
+    cfg.lo = 24;
+    cfg.hi = 48;
+    cfg.instance_id = "test-prefix-tail";
+    cfg.worker_data_port = data_port;
+    cfg.worker_signal_port = signal_port;
+    cfg.prefix_lease = std::chrono::milliseconds(500);
+
+    std::atomic<int> computes{0}, restores{0}, resets{0};
+    std::mutex reset_mu;
+    std::condition_variable reset_cv;
+    cfg.prefix_restore = [&](int slot, const BoundaryFrame& f, const std::atomic<bool>&) {
+        ++restores;
+        return slot == 0 && f.pos0 == 3 && f.next_token == std::vector<int32_t>{11, 12, 13};
+    };
+    StageWorkerCompute compute = [&](int, const BoundaryFrame*, int32_t token, int64_t,
+                                     BoundaryFrame& out, std::string&) {
+        ++computes;
+        out.next_token = {token + 1};
+        return true;
+    };
+    StageWorkerReset reset = [&](int, std::string&) {
+        std::lock_guard<std::mutex> lock(reset_mu);
+        ++resets;
+        reset_cv.notify_all();
+        return true;
+    };
+    std::string worker_err;
+    std::thread worker([&] { stage_worker_run(cfg, compute, reset, nullptr, nullptr, worker_err); });
+    BoundarySocket data, signal;
+    check(data_listener.accept_one(data, err), "H: data accepted");
+    check(daemon_hello(data, cfg.instance_id, cfg.lo, cfg.hi), "H: data hello");
+    check(signal_listener.accept_one(signal, err), "H: signal accepted");
+    check(daemon_hello(signal, cfg.instance_id, cfg.lo, cfg.hi), "H: signal hello");
+    check(daemon_recv_ready(data), "H: worker ready");
+    check(data.set_timeouts(3000, 3000, err), "H: bounded data I/O");
+
+    auto send = [&](const BoundaryFrame& f) {
+        std::vector<uint8_t> bytes;
+        std::string reason;
+        const bool sent = boundary_serialize(f, bytes, reason) && data.send_frame(bytes, reason);
+        check(sent, "H: send frame: " + reason);
+    };
+    auto expect = [&](const BoundaryFrame& sent, uint16_t kind) {
+        std::vector<uint8_t> bytes;
+        BoundaryFrame got;
+        std::string reason;
+        const bool received = data.recv_frame(bytes, reason, 1 << 20) &&
+                              boundary_deserialize(bytes.data(), bytes.size(), got, reason);
+        check(received, "H: receive response: " + reason);
+        check(got.kind == kind && got.request_id == sent.request_id && got.session_id == sent.session_id &&
+              got.prefix_origin == sent.prefix_origin && got.layer_begin == 24 && got.layer_end == 48,
+              "H: response comes from tail for the same attempt");
+    };
+    auto make_reset = [](BoundaryFrame f) {
+        f.kind = kBoundaryPrefixReset;
+        f.pos0 = 0;
+        f.rows = 1;
+        f.next_token = {-1};
+        return f;
+    };
+    BoundaryFrame prepare;
+    prepare.kind = kBoundaryPrefixPrepare;
+    prepare.prefix_origin = "head-this-boot";
+    prepare.request_id = 1;
+    prepare.session_id = 82;
+    prepare.model_fingerprint = 782;
+    prepare.layer_end = 24;
+    prepare.pos0 = prepare.rows = 3;
+    prepare.next_token = {11, 12, 13};
+    send(prepare);
+    expect(prepare, kBoundaryPrefixPrepare);
+
+    const std::string unrelated_cancel = R"({"type":"cancel","request_id":"a-different-request"})";
+    check(signal.set_timeouts(3000, 3000, err), "H: bounded signal I/O");
+    check(signal.send_frame({unrelated_cancel.begin(), unrelated_cancel.end()}, err), "H: sends unrelated cancel");
+    std::vector<uint8_t> ack_bytes;
+    const bool received_ack = signal.recv_frame(ack_bytes, err, 1 << 20);
+    check(received_ack, "H: receives unrelated cancel acknowledgement");
+    if (received_ack) {
+        const auto ack = json::parse(ack_bytes.begin(), ack_bytes.end());
+        check(ack.value("type", "") == "cancel_ack" && ack.value("status", "") == "unknown",
+              "H: a prepared slot does not guess which request to cancel");
+    }
+
+    auto discard = make_reset(prepare);
+    auto stale = discard;
+    stale.prefix_origin = "head-previous-boot";
+    send(stale);
+    BoundaryFrame early;
+    early.kind = kBoundaryRows;
+    early.request_id = prepare.request_id;
+    early.session_id = prepare.session_id;
+    early.layer_end = 24;
+    early.pos0 = 0; // would otherwise reset and start computing
+    early.rows = 1;
+    early.next_token = {11};
+    send(early);
+    send(discard);
+    expect(discard, kBoundaryPrefixReset);
+    check(resets == 1 && computes == 0, "H: stale reset and early data did not undo the reservation");
+
+    const auto retired = prepare;
+    send(retired); // must not reopen an already retired attempt
+    ++prepare.request_id;
+    prepare.next_token[2] = 33;
+    send(prepare);
+    expect(prepare, kBoundaryPrefixMiss);
+    discard = make_reset(prepare);
+    send(discard);
+    expect(discard, kBoundaryPrefixReset);
+    check(restores == 2 && resets == 2 && computes == 0, "H: miss reserves until a complete reset");
+
+    ++prepare.request_id;
+    prepare.next_token[2] = 13;
+    send(prepare);
+    expect(prepare, kBoundaryPrefixPrepare);
+    {
+        std::unique_lock<std::mutex> lock(reset_mu);
+        check(reset_cv.wait_for(lock, std::chrono::seconds(3), [&] { return resets >= 3; }),
+              "H: a lost response lease expires and resets the downstream slot");
+    }
+    early.request_id = 4;
+    send(early);
+    expect(early, kBoundaryRows);
+    check(resets == 4 && computes == 1, "H: cold work is possible after the expired slot was cleaned");
+
+    const std::string shutdown = R"({"type":"shutdown","deadline_ms":2000})";
+    check(signal.send_frame({shutdown.begin(), shutdown.end()}, err), "H: shutdown sent");
+    worker.join();
+    check(worker_err.empty(), "H: worker returned cleanly: " + worker_err);
+}
+
 }  // namespace
 
 int main() {
@@ -895,6 +1037,7 @@ int main() {
     section_e();
     section_f();
     section_g();
+    section_h();
     std::fprintf(stderr, "\n%d checks, %d failed\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

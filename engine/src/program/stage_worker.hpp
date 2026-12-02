@@ -10,6 +10,7 @@
 #include "strata/core/boundary_wire.hpp"
 #include "strata/core/control_wire.hpp"
 #include "strata/core/entry_bridge.hpp"
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -18,6 +19,7 @@
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -62,6 +64,11 @@ struct StageWorkerConfig {
     // cancellation, same as before this existed. generate.cpp wires its own --eos-ids/--stop-eos
     // options into this without stage_worker.hpp ever learning what a token means.
     StageWorkerIsEOS is_eos;
+    // Experimental downstream seam. A true result means an exact prefix was fully restored in
+    // this slot; false may mean a partial restore and still requires reset. Real engines do not
+    // configure it yet. The control response does not itself authorize computation.
+    std::function<bool(int slot, const core::BoundaryFrame&, const std::atomic<bool>&)> prefix_restore;
+    std::chrono::milliseconds prefix_lease{5000};
 };
 // Per-stage accounting for the whole session. The agent reads request k's own cost from the difference between
 // rows k and k-1.
@@ -177,6 +184,7 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
     // that ever erases from `request_slot` or flips `occupied` off.
     struct SlotState {
         bool occupied = false;
+        bool prefix_reserved = false; // guarded by state_mu; never use current-slot cancel for this
         int64_t pf_n = -1, pf_elems = 0;
         std::vector<float> pf_rows;
         std::vector<int32_t> pf_tokens;
@@ -215,6 +223,7 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
             request_slot[rid] = idx;
         }
         SlotState& st = slot_state[(size_t) idx];
+        st.prefix_reserved = false;
         st.pf_n = -1;
         st.pf_elems = 0;
         st.pf_rows.clear();
@@ -340,8 +349,13 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
                     if (have_rid) {
                         auto it = request_slot.find(rid);
                         if (it != request_slot.end()) {
-                            slot_state[(size_t) it->second].cancelled.store(true, std::memory_order_relaxed);
-                            known = true;
+                            auto& slot = slot_state[(size_t) it->second];
+                            // A prepared tail has no mapping for the signal's string ID yet. An
+                            // unrelated cancel must not clear it by guessing the current slot.
+                            if (!slot.prefix_reserved) {
+                                slot.cancelled.store(true, std::memory_order_relaxed);
+                                known = true;
+                            }
                         }
                     }
                     // Tell the daemon whether this stage knew the request. Without it /cancel can only
@@ -519,8 +533,84 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
         std::fflush(stderr);
     };
 
+    // A prepared prefix owns the serial downstream slot until reset or expiry. Keep this
+    // separate from ordinary prompt assembly: neither a proposal nor its echo is a work frame.
+    const bool prefix_receiver = c.lo > 0 && c.batch == 1 && c.prefix_restore && reset;
+    struct PreparedPrefix {
+        BoundaryFrame proposal;
+        int slot;
+        std::chrono::steady_clock::time_point expires;
+    };
+    std::optional<PreparedPrefix> prepared;
+    struct PrefixAttempt {
+        std::string origin;
+        uint64_t request;
+    };
+    std::deque<PrefixAttempt> retired_prefixes;
+    auto reset_prefix = [&]() -> bool {
+        if (!reset(prepared->slot, err)) return false;
+        const auto rid = prepared->proposal.request_id;
+        retired_prefixes.push_back({std::move(prepared->proposal.prefix_origin), rid});
+        if (retired_prefixes.size() > kCancelledTombstones) retired_prefixes.pop_front();
+        {
+            std::lock_guard<std::mutex> lock(state_mu);
+            release_slot(rid);
+            if (have_current && current_request_id == rid) have_current = false;
+        }
+        prepared.reset();
+        return true;
+    };
+    auto handle_prefix_control = [&](BoundaryFrame& frame) -> bool {
+        if (!prefix_receiver || frame.layer_begin != 0 || frame.layer_end != c.lo) {
+            drop_frame("unexpected prefix control frame");
+            return true;
+        }
+        if (frame.kind == kBoundaryPrefixReset) {
+            if (!prepared) return true;
+            const auto& proposal = prepared->proposal;
+            if (frame.prefix_origin != proposal.prefix_origin || frame.request_id != proposal.request_id ||
+                frame.session_id != proposal.session_id || frame.model_fingerprint != proposal.model_fingerprint)
+                return true;
+            // Echo reset only after the backend has successfully cleared any partial restore.
+            if (!reset_prefix()) return false;
+        } else {
+            if (frame.kind != kBoundaryPrefixPrepare || prepared ||
+                std::any_of(retired_prefixes.begin(), retired_prefixes.end(), [&](const PrefixAttempt& attempt) {
+                    return attempt.origin == frame.prefix_origin && attempt.request == frame.request_id;
+                })) return true;
+            int slot = -1;
+            {
+                std::lock_guard<std::mutex> lock(state_mu);
+                if (request_slot.empty()) {
+                    slot = ensure_slot(frame.request_id);
+                    if (slot >= 0) {
+                        slot_state[(size_t) slot].prefix_reserved = true;
+                        current_request_id = frame.request_id;
+                        have_current = true;
+                    }
+                }
+            }
+            if (slot < 0) {
+                drop_frame("prefix proposal requires an idle stage");
+                return true;
+            }
+            const auto expires = std::chrono::steady_clock::now() + c.prefix_lease;
+            prepared.emplace(PreparedPrefix{frame, slot, expires});
+            const auto& cancelled = slot_state[(size_t) slot].cancelled;
+            const bool restored = c.prefix_restore(slot, frame, cancelled);
+            if (cancelled.load(std::memory_order_relaxed) || std::chrono::steady_clock::now() >= expires)
+                return reset_prefix();
+            if (!restored) frame.kind = kBoundaryPrefixMiss;
+        }
+        frame.layer_begin = c.lo;
+        frame.layer_end = c.hi;
+        return send(frame);
+    };
+
     std::vector<BoundaryFrame> pending;
     for (;;) {
+        if (prepared && (slot_state[(size_t) prepared->slot].cancelled.load(std::memory_order_relaxed) ||
+                         std::chrono::steady_clock::now() >= prepared->expires) && !reset_prefix()) return false;
         BoundaryFrame in;
         bool have_in = false;
 
@@ -536,8 +626,13 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
                         continue;
                     }
                     if (boundary_is_prefix_control(in.kind)) {
-                        // Prefix control must never fall through to tensor/prompt computation.
-                        drop_frame("prefix resume is not enabled");
+                        if (!handle_prefix_control(in)) return false;
+                        continue;
+                    }
+                    if (prepared) {
+                        // No start transition yet: don't let an ordinary position-zero frame reset
+                        // the reservation or let a nonzero frame begin work on a partial restore.
+                        drop_frame("computation while a prefix attempt is prepared");
                         continue;
                     }
                     have_in = true;
@@ -638,7 +733,9 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
                 return false;
             }
             lock.unlock();
-            if (!woke_for_frame && !drain_cancelled_slots()) return false;
+            // Prepared slots have a separate reset contract. The normal drain would release
+            // the slot without clearing a partially restored backend state.
+            if (!woke_for_frame && !prepared && !drain_cancelled_slots()) return false;
             continue;   // something is in `incoming` now - the opportunistic check above picks it up
         }
         if (prefill && in.kind == kBoundaryRequest) {
