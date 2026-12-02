@@ -9,6 +9,7 @@
 //   n_tensors x { u16 name_len | name bytes | i64 rows | i64 elems_per_row }
 //   rows x i32 next_token
 //   payload: for each tensor in order, rows * elems_per_row f32
+//   prefix control kinds only: u16 origin_len | origin instance bytes
 //
 // `request_id` is from version 4 (Tectonic wire v4); `session_id` is new in version 5 (see
 // kBoundaryVersion's 4->5 note in boundary_wire.hpp) - both sit beside `model_fingerprint` because all
@@ -140,6 +141,7 @@ BoundaryFrame& BoundaryFrame::operator=(const BoundaryFrame& o) {
     rows = o.rows;
     layer_begin = o.layer_begin;
     layer_end = o.layer_end;
+    prefix_origin = o.prefix_origin;
     next_token = o.next_token;
     n_tensors = o.n_tensors;
     storage = o.storage;
@@ -163,6 +165,8 @@ BoundaryFrame& BoundaryFrame::operator=(BoundaryFrame&& o) noexcept {
     rows = o.rows;
     layer_begin = o.layer_begin;
     layer_end = o.layer_end;
+    prefix_origin = std::move(o.prefix_origin);
+    o.prefix_origin.clear();
     next_token = std::move(o.next_token);
     n_tensors = o.n_tensors;
     storage = std::move(o.storage);
@@ -220,8 +224,11 @@ size_t boundary_serialize_size(const BoundaryFrame& f) {
     for (int i = 0; i < f.n_tensors; ++i) n += 2 + std::strlen(f.tensors[i].name) + 8 + 8;
     n += (size_t) boundary_wire_token_count(f) * 4;
     for (int i = 0; i < f.n_tensors; ++i) n += (size_t) f.tensors[i].floats() * 4;
+    if (boundary_is_prefix_control(f.kind)) n += 2 + f.prefix_origin.size();
     return n;
 }
+
+static constexpr size_t kMaxPrefixOriginBytes = 256;
 
 // Unlike tensor frames, a prefix proposal contains EXACTLY the consumed IDs; never pad a
 // short token vector into a different proposal. Reset has one sentinel row for the wire framing.
@@ -234,7 +241,8 @@ static bool prefix_control_shape(uint16_t kind, uint16_t tensors, int64_t pos, i
 bool boundary_serialize(const BoundaryFrame& f, std::vector<uint8_t>& out, std::string& err) {
     if (!prefix_control_shape(f.kind, (uint16_t) f.n_tensors, f.pos0, f.rows) ||
         (boundary_is_prefix_control(f.kind) &&
-         (f.next_token.size() != (size_t) f.rows ||
+         (f.prefix_origin.empty() || f.prefix_origin.size() > kMaxPrefixOriginBytes ||
+          f.next_token.size() != (size_t) f.rows ||
           (f.kind == kBoundaryPrefixReset && f.next_token[0] != -1)))) {
         err = "boundary: invalid prefix control frame";
         return false;
@@ -292,6 +300,10 @@ bool boundary_serialize(const BoundaryFrame& f, std::vector<uint8_t>& out, std::
     for (int i = 0; i < f.n_tensors; ++i) {
         const BoundaryTensor& t = f.tensors[i];
         for (int64_t k = 0; k < t.floats(); ++k) put_f32(out, t.host[k]);
+    }
+    if (boundary_is_prefix_control(f.kind)) {
+        put_u16(out, (uint16_t) f.prefix_origin.size());
+        out.insert(out.end(), f.prefix_origin.begin(), f.prefix_origin.end());
     }
     return true;
 }
@@ -389,6 +401,16 @@ bool boundary_deserialize(const uint8_t* bytes, size_t n, BoundaryFrame& f, std:
     if (!r.ok) {
         err = "boundary: truncated payload";
         return false;
+    }
+    f.prefix_origin.clear();
+    if (boundary_is_prefix_control(f.kind)) {
+        const uint16_t len = r.u16();
+        if (len == 0 || len > kMaxPrefixOriginBytes || !r.need(len)) {
+            err = "boundary: invalid prefix origin instance";
+            return false;
+        }
+        f.prefix_origin.assign(reinterpret_cast<const char*>(r.p + r.at), len);
+        r.at += len;
     }
     f.rebind();   // the offsets recorded while parsing now aim at this frame's storage
     // A STREAM MAY HOLD SEVERAL FRAMES: the prompt path writes one per chunk and the decode path one per window,

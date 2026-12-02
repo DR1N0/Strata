@@ -26,7 +26,8 @@ public:
     Action returned(const core::BoundaryFrame& frame, Clock::time_point now) {
         const Action current = tick(now);
         if (current != Action::wait) return current;
-        if (frame.request_id != proposal_.request_id || frame.session_id != proposal_.session_id ||
+        if (frame.prefix_origin != proposal_.prefix_origin || frame.request_id != proposal_.request_id ||
+            frame.session_id != proposal_.session_id ||
             frame.model_fingerprint != proposal_.model_fingerprint ||
             frame.layer_begin != tail_lo_ || frame.layer_end != tail_hi_ || frame.n_tensors != 0)
             return Action::wait;
@@ -47,7 +48,8 @@ public:
     // miss and cannot implicitly start a cold request on a path of unknown state.
     Action tick(Clock::time_point now) {
         if (phase_ == Phase::finished) return Action::idle;
-        if (now >= deadline_ || proposal_.kind != core::kBoundaryPrefixPrepare || proposal_.n_tensors != 0 ||
+        if (now >= deadline_ || proposal_.prefix_origin.empty() ||
+            proposal_.kind != core::kBoundaryPrefixPrepare || proposal_.n_tensors != 0 ||
             proposal_.pos0 <= 0 || proposal_.rows != proposal_.pos0 || proposal_.rows > core::kBoundaryMaxFrameRows ||
             proposal_.next_token.size() != (size_t) proposal_.rows || tail_lo_ >= tail_hi_)
             return finish(Action::fail);

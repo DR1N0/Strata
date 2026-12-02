@@ -252,6 +252,7 @@ int main() {
             f.kind = kind;
             f.request_id = 101;
             f.session_id = 42;
+            f.prefix_origin = "stage-0-unique-instance";
             f.pos0 = kind == kBoundaryPrefixReset ? 0 : 3;
             f.next_token = kind == kBoundaryPrefixReset ? std::vector<int32_t>{-1} : std::vector<int32_t>{11, 12, 13};
             f.rows = (int64_t) f.next_token.size();
@@ -259,8 +260,10 @@ int main() {
             BoundaryFrame out;
             check(boundary_deserialize(bytes.data(), bytes.size(), out, err), "prefix control deserializes", err);
             check(out.kind == f.kind && out.request_id == f.request_id && out.session_id == f.session_id &&
-                  out.pos0 == f.pos0 && out.rows == f.rows && out.n_tensors == 0 && out.next_token == f.next_token,
-                  "prefix control preserves the route and exact token position");
+                  out.pos0 == f.pos0 && out.rows == f.rows && out.n_tensors == 0 && out.next_token == f.next_token &&
+                  out.prefix_origin == f.prefix_origin && bytes.size() == boundary_serialize_size(f),
+                  "prefix control preserves the route, exact token position and origin instance");
+            check(!boundary_deserialize(bytes.data(), bytes.size() - 1, out, err), "rejects a truncated origin");
             auto bad = bytes;
             bad[34] ^= 0x10;   // pos0, after the fixed routing header
             check(!boundary_deserialize(bad.data(), bad.size(), out, err), "rejects a conflicting prefix position");
@@ -270,11 +273,16 @@ int main() {
         BoundaryFrame reset;
         reset.kind = kBoundaryPrefixReset;
         reset.rows = 1;
+        reset.next_token = {-1};
+        check(!boundary_serialize(reset, bytes, err), "rejects prefix control without an origin");
+        reset.prefix_origin.assign(257, 'x');
+        check(!boundary_serialize(reset, bytes, err), "rejects an oversized origin");
+        reset.prefix_origin = "stage-0-unique-instance";
         reset.next_token = {9};
         check(!boundary_serialize(reset, bytes, err), "rejects a wrong reset marker on write");
         reset.next_token = {-1};
         check(boundary_serialize(reset, bytes, err), "writes the canonical reset marker", err);
-        bytes.back() = 0;
+        bytes[66] = 0;  // start of the token vector (before the origin trailer)
         BoundaryFrame out;
         check(!boundary_deserialize(bytes.data(), bytes.size(), out, err), "rejects a wrong reset marker on read");
     }

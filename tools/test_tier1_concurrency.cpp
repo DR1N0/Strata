@@ -295,6 +295,7 @@ void section_b() {
     disabled_reset.kind = kBoundaryPrefixReset;
     disabled_reset.request_id = 9000;
     disabled_reset.session_id = 42;
+    disabled_reset.prefix_origin = "stage-0-previous-instance";
     disabled_reset.rows = 1;
     disabled_reset.next_token = {-1};
     std::vector<uint8_t> reset_bytes;
@@ -817,6 +818,7 @@ void section_g() {
     prepare.kind = kBoundaryPrefixPrepare;
     prepare.request_id = 78;
     prepare.session_id = 42;
+    prepare.prefix_origin = "stage-0-current-instance";
     prepare.model_fingerprint = 8;
     prepare.layer_begin = 0;
     prepare.layer_end = 24;
@@ -840,6 +842,9 @@ void section_g() {
     auto wrong = ready;
     --wrong.request_id;
     check(warm.returned(wrong, now) == Action::wait, "G: a previous attempt cannot release the gate");
+    wrong = ready;
+    wrong.prefix_origin = "stage-0-previous-instance";
+    check(warm.returned(wrong, now) == Action::wait, "G: same numbered request before restart cannot release the gate");
     wrong = ready;
     ++wrong.session_id;
     check(warm.returned(wrong, now) == Action::wait, "G: a different session cannot release the gate");

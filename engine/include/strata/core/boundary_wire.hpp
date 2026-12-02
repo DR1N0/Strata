@@ -137,6 +137,8 @@ struct BoundaryFrame {
     int64_t rows = 0;                 ///< T: a decode window, a prompt chunk, or a Request's prompt length
     int64_t layer_begin = 0;          ///< the producing stage's [begin, end)
     int64_t layer_end = 0;
+    // Only prefix control frames serialize this. request_id is unique only within this origin.
+    std::string prefix_origin;
     /// The tokens this message carries: ONE PER ROW, so `next_token.size()` grows with `rows`.  It starts at
     /// `kBoundaryMaxRows` (16) so that `frame.next_token[r]` keeps working for a decode window without sizing
     /// anything; `boundary_frame_alloc` and the deserializer resize it to `rows`, which is what makes a
