@@ -72,6 +72,8 @@ else()
 endif()
 
 add_test(NAME prompt_handoff COMMAND prompt_handoff_test)
+target_include_directories(checkpoint_carve_test PRIVATE ${STRATA_ROOT}/include)
+add_test(NAME checkpoint_carve COMMAND checkpoint_carve_test)
 
 find_package(Python3 COMPONENTS Interpreter QUIET)
 if(Python3_Interpreter_FOUND)

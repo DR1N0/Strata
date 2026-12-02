@@ -12,6 +12,7 @@
 // block's projections run on the GPU; its norms, gate and conv (10240 values) on the CPU between two command buffers
 // (layer 0 | layers 1..47 + head).
 #include "gguf_lite.h"
+#include "checkpoint_carve.h"
 #include "mtl_rt.h"
 #include "moe_tiles.h"
 #include "resource_path.h"
@@ -282,6 +283,7 @@ public:
     // PLE history, each QSA layer's indexer tail and tail-block key); the KV and pooled keys are positional
     bool checkpoint_save(strata::core::ConversationCheckpoint& c, std::string& err);
     bool checkpoint_restore(const strata::core::ConversationCheckpoint& c, std::string& err);
+    CheckpointCarve<mtl::Buffer> checkpoint_carve() const;
     // Conversation parking reads the K/V from the session's QsaStates.  On Metal the K/V lives only in this window's buffers
     // (the session's own pools are never written), so each owned QsaState is pointed at the window's buffers: the same
     // cell-major layout the generic snapshot copies as byte prefixes (kq/vq cells*512 B, scales cells*16 B, pooled rows*512 B).
@@ -298,6 +300,12 @@ public:
     int set_of(const strata::core::SessionState* s) const {
         auto it = set_of_ss_.find(s);
         return it == set_of_ss_.end() ? 0 : it->second;
+    }
+    int checkpoint_set_of(const strata::core::SessionState* s) const {
+        if (!s) return -1;
+        if (s == main_ss_) return 0;
+        auto it = set_of_ss_.find(s);
+        return it == set_of_ss_.end() ? -1 : it->second;
     }
     // one window of S one-token rows, row t = slot rows[t] at position pos[t]: each runs and commits in its own state
     bool run_slots(const int* rows, int S, const int32_t* tokens, const int64_t* pos, int32_t* out, std::string& err);
@@ -2602,44 +2610,30 @@ void Window::bind_draft(strata::core::QsaState& st) {
     bind_qsa(st, mkq_[0], mvq_[0], mksc_[0], mvsc_[0], nullptr, nullptr, nullptr, max_cells_);
 }
 
+CheckpointCarve<mtl::Buffer> Window::checkpoint_carve() const {
+    // The global Window ordinals are sparse for a split session; checkpoint rows are compact.
+    return {gst_, ghist_[hp_], tail_, dead_, pleHist_,
+            {ss_->gdn_ord0, ss_->gdn_alloc}, {ss_->qsa_ord0, ss_->qsa_alloc},
+            GST_B, HIST_B, 3 * sizeof(float) * G_ID, TAIL_B, DEAD_B, ss_->ple_hist ? PLEH_B : 0};
+}
+
 bool Window::checkpoint_save(strata::core::ConversationCheckpoint& c, std::string& err) {
-    (void) err;
-    if (pend_fold_ > 0) {   // the last commit's fold first: the checkpoint is the state after it
-        std::vector<mtl::Dispatch> ds;
-        nb_ = false;
-        fold(ds, pend_fold_, 1 - hp_);
-        cx_->run_graph(ds);
-        pend_fold_ = 0;
-    }
-    // The checkpoint is the shared contract (core/conversation_state.cpp's conversation_state_sizes), the one the CUDA indexer
-    // keeps: the raw tail is idx_block - 1 = 3 rows a layer and block_pos is a scratch int32 a layer.  This window's ring has
-    // 4 rows (slot = cell % 4), but row 3 is written by the cell that completes the block before it is read, so it never
-    // has to survive a checkpoint: rows 0..2 are the whole state (the means are identical, qsa.metal qsa_prep).
-    const size_t gs = GST_B, hs = HIST_B, ts = 3 * 4 * G_ID, dsz = DEAD_B;
-    c.gdn.resize(gst_.size() * (gs + hs));
-    size_t sbad = 0;
-    for (size_t i = 0; i < gst_.size(); ++i) {
-        uint8_t* d8 = c.gdn.data() + i * (gs + hs);
-        std::memcpy(d8, gst_[i].ptr, gs);
-        std::memcpy(d8 + gs, ghist_[hp_][i].ptr, hs);
-        // Never persist a non-finite word.  The record is restored wholesale - by this session's recovery path and
-        // by the next session's cold start - so one saved NaN re-poisons every later run from a state that looks
-        // clean.  Zero is the neutral value for both the scan state and the conv history.
-        uint32_t* w = (uint32_t*) d8;
-        for (size_t k = 0; k < (gs + hs) / 4; ++k)
-            if ((w[k] & 0x7F800000u) == 0x7F800000u) { w[k] = 0u; ++sbad; }
-    }
-    if (sbad)
+    // The shared layout stores the first three raw indexer rows. The fourth is written by
+    // the cell that completes the block before it is read, and is not part of a new checkpoint.
+    auto commit_pending = [&] {
+        if (pend_fold_ > 0) {
+            std::vector<mtl::Dispatch> ds;
+            nb_ = false;
+            fold(ds, pend_fold_, 1 - hp_);
+            cx_->run_graph(ds);
+            pend_fold_ = 0;
+        }
+    };
+    size_t scrubbed = 0;
+    if (!checkpoint_carve().save(c, commit_pending, scrubbed, err)) return false;
+    if (scrubbed)
         std::fprintf(stderr, "strata metal: #879 save, %zu tokens: dropped %zu non-finite words instead of persisting them\n",
-                     c.ids.size(), sbad);
-    c.ple.assign((const uint8_t*) pleHist_.ptr, (const uint8_t*) pleHist_.ptr + PLEH_B);
-    c.tails.resize(tail_.size() * ts);
-    c.dead.resize(dead_.size() * dsz);
-    for (size_t j = 0; j < tail_.size(); ++j) {
-        std::memcpy(c.tails.data() + j * ts, tail_[j].ptr, ts);   // rows 0..2 of the 4-row ring
-        std::memcpy(c.dead.data() + j * dsz, dead_[j].ptr, dsz);
-    }
-    c.block_pos.assign(tail_.size() * sizeof(int32_t), 0);   // scratch on every backend: written before it is read
+                     c.ids.size(), scrubbed);
     return true;
 }
 
@@ -2685,46 +2679,13 @@ void Window::reset() {
 }
 
 bool Window::checkpoint_restore(const strata::core::ConversationCheckpoint& c, std::string& err) {
-    const size_t gs = GST_B, hs = HIST_B, ts = 3 * 4 * G_ID, tsw = TAIL_B, dsz = DEAD_B;
-    if (c.gdn.size() != gst_.size() * (gs + hs) || c.ple.size() != (size_t) PLEH_B ||
-        (c.tails.size() != tail_.size() * ts && c.tails.size() != tail_.size() * tsw) || c.dead.size() != dead_.size() * dsz) {
-        err = "metal window: the checkpoint is not this engine's (sizes differ)";
-        return false;
-    }
+    size_t bad = 0, badl = 0;
+    if (!checkpoint_carve().restore(c, bad, badl, err)) return false;
     pend_fold_ = 0;   // the restored state replaces whatever was pending
     last_T_ = 0;
-    // The blob being restored is UNTRUSTED.  A layer of NaN cannot come out of the contractive GDN scan (every
-    // ssm_a is negative, so the decay is <= 1 and the delta rule is bounded), so if it is already in the record it
-    // arrived through the checkpoint - and the #879 recovery restores this very buffer, which is what made one bad
-    // value permanent: it was saved, restored, and re-propagated on every retry.  Zero is the neutral value for both
-    // parts (the state is a memory of v, the conv history is three boundary tokens), so clearing them costs a
-    // three-token warm-up in the affected layer and nothing else.  inf is cleared with NaN: both poison the
-    // recurrence and neither is reachable from a healthy state.  Restore only, so it is off the hot path.
-    const size_t sw = gs / 4, hwc = hs / 4;
-    size_t bad = 0, badl = 0;
-    for (size_t i = 0; i < gst_.size(); ++i) {
-        const uint8_t* s8 = c.gdn.data() + i * (gs + hs);
-        std::memcpy(gst_[i].ptr, s8, gs);
-        std::memcpy(ghist_[hp_][i].ptr, s8 + gs, hs);
-        uint32_t* st = (uint32_t*) gst_[i].ptr;
-        uint32_t* hw = (uint32_t*) ghist_[hp_][i].ptr;
-        size_t here = 0;
-        for (size_t k = 0; k < sw; ++k)
-            if ((((const uint32_t*) s8)[k] & 0x7F800000u) == 0x7F800000u) { st[k] = 0u; ++here; }
-        for (size_t k = 0; k < hwc; ++k)
-            if ((((const uint32_t*) (s8 + gs))[k] & 0x7F800000u) == 0x7F800000u) { hw[k] = 0u; ++here; }
-        if (here) { bad += here; ++badl; }
-    }
     if (bad)
         std::fprintf(stderr, "strata metal: #879 restore, %zu tokens: cleared %zu non-finite words from the state and "
                              "conv history of %zu layer(s) - the checkpoint was already poisoned\n", c.ids.size(), bad, badl);
-    std::memcpy(pleHist_.ptr, c.ple.data(), c.ple.size());
-    const size_t cts = c.tails.size() / std::max<size_t>(tail_.size(), 1);   // 3 rows (the shared contract) or 4 (an older image)
-    for (size_t j = 0; j < tail_.size(); ++j) {
-        std::memset(tail_[j].ptr, 0, tsw);
-        std::memcpy(tail_[j].ptr, c.tails.data() + j * cts, cts);
-        std::memcpy(dead_[j].ptr, c.dead.data() + j * dsz, dsz);
-    }
     return true;
 }
 
@@ -4005,14 +3966,18 @@ void window_reset(const strata::core::SessionState* ss) {
 }
 bool window_checkpoint_save(strata::core::ConversationCheckpoint& c, const strata::core::SessionState* ss, std::string& err) {
     if (g_the_window == nullptr || !g_the_window->ready()) { err = "metal window: not up"; return false; }
-    g_the_window->activate(g_the_window->set_of(ss));   // a batch slot's session: that slot's running state
+    const int set = g_the_window->checkpoint_set_of(ss);
+    if (set < 0) { err = "metal window: unknown checkpoint session"; return false; }
+    g_the_window->activate(set);
     const bool ok = g_the_window->checkpoint_save(c, err);
     g_the_window->activate(0);
     return ok;
 }
 bool window_checkpoint_restore(const strata::core::ConversationCheckpoint& c, const strata::core::SessionState* ss, std::string& err) {
     if (g_the_window == nullptr || !g_the_window->ready()) { err = "metal window: not up"; return false; }
-    g_the_window->activate(g_the_window->set_of(ss));
+    const int set = g_the_window->checkpoint_set_of(ss);
+    if (set < 0) { err = "metal window: unknown checkpoint session"; return false; }
+    g_the_window->activate(set);
     const bool ok = g_the_window->checkpoint_restore(c, err);
     g_the_window->activate(0);
     return ok;
