@@ -185,7 +185,9 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
     struct SlotState {
         bool occupied = false;
         bool prefix_reserved = false; // guarded by state_mu; never use current-slot cancel for this
-        int64_t pf_n = -1, pf_elems = 0;
+        int64_t pf_n = -1, pf_elems = 0, pf_start = 0;
+        int64_t prefix_next_pos = -1;
+        uint64_t prefix_session = 0;
         std::vector<float> pf_rows;
         std::vector<int32_t> pf_tokens;
         std::atomic<bool> cancelled{false};
@@ -226,6 +228,9 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
         st.prefix_reserved = false;
         st.pf_n = -1;
         st.pf_elems = 0;
+        st.pf_start = 0;
+        st.prefix_next_pos = -1;
+        st.prefix_session = 0;
         st.pf_rows.clear();
         st.pf_tokens.clear();
         st.cancelled.store(false, std::memory_order_relaxed);
@@ -540,6 +545,7 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
         BoundaryFrame proposal;
         int slot;
         std::chrono::steady_clock::time_point expires;
+        bool restored = false;
     };
     std::optional<PreparedPrefix> prepared;
     struct PrefixAttempt {
@@ -547,11 +553,14 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
         uint64_t request;
     };
     std::deque<PrefixAttempt> retired_prefixes;
+    auto retire_prefix = [&] {
+        retired_prefixes.push_back({std::move(prepared->proposal.prefix_origin), prepared->proposal.request_id});
+        if (retired_prefixes.size() > kCancelledTombstones) retired_prefixes.pop_front();
+    };
     auto reset_prefix = [&]() -> bool {
         if (!reset(prepared->slot, err)) return false;
         const auto rid = prepared->proposal.request_id;
-        retired_prefixes.push_back({std::move(prepared->proposal.prefix_origin), rid});
-        if (retired_prefixes.size() > kCancelledTombstones) retired_prefixes.pop_front();
+        retire_prefix();
         {
             std::lock_guard<std::mutex> lock(state_mu);
             release_slot(rid);
@@ -565,12 +574,24 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
             drop_frame("unexpected prefix control frame");
             return true;
         }
-        if (frame.kind == kBoundaryPrefixReset) {
+        if (frame.kind == kBoundaryPrefixReset || frame.kind == kBoundaryPrefixStart) {
             if (!prepared) return true;
             const auto& proposal = prepared->proposal;
             if (frame.prefix_origin != proposal.prefix_origin || frame.request_id != proposal.request_id ||
                 frame.session_id != proposal.session_id || frame.model_fingerprint != proposal.model_fingerprint)
                 return true;
+            if (frame.kind == kBoundaryPrefixStart) {
+                if (!prepared->restored || frame.pos0 != proposal.pos0 || frame.next_token != proposal.next_token ||
+                    std::chrono::steady_clock::now() >= prepared->expires) return true;
+                auto& slot = slot_state[(size_t) prepared->slot];
+                slot.prefix_next_pos = proposal.pos0;
+                slot.prefix_session = proposal.session_id;
+                // The calculation slot is now owned by the original request, not the lease.
+                // Preserve the reservation flag until release: exact named cancel is not wired for this path.
+                retire_prefix();
+                prepared.reset();
+                return true;
+            }
             // Echo reset only after the backend has successfully cleared any partial restore.
             if (!reset_prefix()) return false;
         } else {
@@ -600,6 +621,7 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
             const bool restored = c.prefix_restore(slot, frame, cancelled);
             if (cancelled.load(std::memory_order_relaxed) || std::chrono::steady_clock::now() >= expires)
                 return reset_prefix();
+            prepared->restored = restored;
             if (!restored) frame.kind = kBoundaryPrefixMiss;
         }
         frame.layer_begin = c.lo;
@@ -630,10 +652,27 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
                         continue;
                     }
                     if (prepared) {
-                        // No start transition yet: don't let an ordinary position-zero frame reset
-                        // the reservation or let a nonzero frame begin work on a partial restore.
+                        // Neither a proposal nor its echo authorizes a data frame before Start.
                         drop_frame("computation while a prefix attempt is prepared");
                         continue;
+                    }
+                    if (prefix_receiver) {
+                        // Slot geometry and prompt progress are main-thread state. Only lookup takes the lock.
+                        int slot;
+                        {
+                            std::lock_guard<std::mutex> state_lock(state_mu);
+                            slot = find_slot(in.request_id);
+                        }
+                        if (slot >= 0) {
+                            auto& st = slot_state[(size_t) slot];
+                            if (st.prefix_next_pos >= 0 && (in.session_id != st.prefix_session ||
+                                (in.kind != kBoundaryEnd && in.pos0 != st.prefix_next_pos) ||
+                                (in.kind == kBoundaryRows && st.pf_n >= 0) ||
+                                (in.kind == kBoundaryPrompt && st.pf_n < 0))) {
+                                drop_frame("work does not match the started prefix attempt");
+                                continue;
+                            }
+                        }
                     }
                     have_in = true;
                 } else if (c.entry_bridge == nullptr) {
@@ -740,13 +779,18 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
         }
         if (prefill && in.kind == kBoundaryRequest) {
             int slot = -1;
+            bool resumed = false;
             {
                 std::lock_guard<std::mutex> lock(state_mu);
-                slot = ensure_slot(in.request_id);
+                slot = find_slot(in.request_id);
+                resumed = slot >= 0 && slot_state[(size_t) slot].prefix_next_pos >= 0;
+                if (resumed && slot_state[(size_t) slot].pf_n >= 0) slot = -1;
+                if (!resumed) slot = ensure_slot(in.request_id);
                 if (slot >= 0) {
                     SlotState& st = slot_state[(size_t) slot];
                     st.pf_tokens.assign(in.next_token.begin(), in.next_token.end());
                     st.pf_n = in.rows;
+                    st.pf_start = resumed ? in.pos0 : 0;
                     current_request_id = in.request_id;
                     have_current = true;
                 }
@@ -756,10 +800,10 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
                 continue;
             }
             if (stats) ++stats->requests;
-            if (reset && !reset(slot, err)) return false;
+            if (!resumed && reset && !reset(slot, err)) return false;
             continue;
         }
-        if (prefill && in.kind == kBoundaryPrompt && in.rows > 1) {
+        if (prefill && in.kind == kBoundaryPrompt && (in.rows > 1 || prefix_receiver)) {
             // Only this (single) thread ever inserts or erases by key, so taking the lock just for the
             // find and releasing it before prefill() - which can run for a while - is correct: nothing
             // else can erase this entry while it is in use below.
@@ -781,8 +825,14 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
                     drop_frame("a prompt chunk frame carries no usable R");
                     continue;
                 }
+                if (st->prefix_next_pos >= 0 && (r->rows > st->pf_n - (st->prefix_next_pos - st->pf_start) ||
+                    (st->pf_elems != 0 && st->pf_elems != r->elems_per_row))) {
+                    drop_frame("prefix suffix chunk exceeds its declared shape");
+                    continue;
+                }
                 if (st->pf_elems == 0) st->pf_elems = r->elems_per_row;
                 st->pf_rows.insert(st->pf_rows.end(), r->host, r->host + r->floats());
+                if (st->prefix_next_pos >= 0) st->prefix_next_pos += r->rows;
                 if (stats) { stats->positions += r->rows; stats->prompt_positions += r->rows; }
                 if ((int64_t) st->pf_rows.size() / st->pf_elems < st->pf_n) continue;
                 int slot = -1;
@@ -794,7 +844,7 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
                 const auto t0 = std::chrono::steady_clock::now();
                 const StageWorkerEmit no_emit = [](BoundaryFrame&) { return true; };
                 const bool ok =
-                    prefill(slot, st->pf_tokens.data(), st->pf_n, 0, st->pf_rows.data(), st->pf_elems,
+                    prefill(slot, st->pf_tokens.data(), st->pf_n, st->pf_start, st->pf_rows.data(), st->pf_elems,
                             &slot_state[(size_t) slot].cancelled, no_emit, err);
                 if (stats) {
                     stats->prefill_ms +=
@@ -1060,6 +1110,8 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
         const auto t0 = std::chrono::steady_clock::now();
         BoundaryFrame out;
         if (!compute(slot, c.lo > 0 ? &in : nullptr, token, in.pos0, out, err)) return false;
+        auto& computed_slot = slot_state[(size_t) slot];
+        if (computed_slot.prefix_next_pos >= 0) ++computed_slot.prefix_next_pos;
         if (stats) {
             stats->compute_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             ++stats->positions;

@@ -902,17 +902,28 @@ void section_h() {
     cfg.worker_signal_port = signal_port;
     cfg.prefix_lease = std::chrono::milliseconds(500);
 
-    std::atomic<int> computes{0}, restores{0}, resets{0};
+    std::atomic<int> computes{0}, restores{0}, resets{0}, suffix_prefills{0};
+    std::atomic<int64_t> last_compute_pos{-1};
     std::mutex reset_mu;
     std::condition_variable reset_cv;
     cfg.prefix_restore = [&](int slot, const BoundaryFrame& f, const std::atomic<bool>&) {
         ++restores;
         return slot == 0 && f.pos0 == 3 && f.next_token == std::vector<int32_t>{11, 12, 13};
     };
-    StageWorkerCompute compute = [&](int, const BoundaryFrame*, int32_t token, int64_t,
+    StageWorkerCompute compute = [&](int, const BoundaryFrame*, int32_t token, int64_t pos,
                                      BoundaryFrame& out, std::string&) {
         ++computes;
+        last_compute_pos = pos;
         out.next_token = {token + 1};
+        return true;
+    };
+    StageWorkerPrefill prefill = [&](int slot, const int32_t* tokens, int64_t n, int64_t pos, const float* hand,
+                                     int64_t elems, const std::atomic<bool>*, const StageWorkerEmit&, std::string& reason) {
+        if (slot != 0 || !hand || elems != 1 || n != 1 || pos != 3 || tokens[0] != 14 || hand[0] != 14.0f) {
+            reason = "unexpected suffix prefill";
+            return false;
+        }
+        ++suffix_prefills;
         return true;
     };
     StageWorkerReset reset = [&](int, std::string&) {
@@ -922,7 +933,7 @@ void section_h() {
         return true;
     };
     std::string worker_err;
-    std::thread worker([&] { stage_worker_run(cfg, compute, reset, nullptr, nullptr, worker_err); });
+    std::thread worker([&] { stage_worker_run(cfg, compute, reset, prefill, nullptr, worker_err); });
     BoundarySocket data, signal;
     check(data_listener.accept_one(data, err), "H: data accepted");
     check(daemon_hello(data, cfg.instance_id, cfg.lo, cfg.hi), "H: data hello");
@@ -1020,6 +1031,43 @@ void section_h() {
     send(early);
     expect(early, kBoundaryRows);
     check(resets == 4 && computes == 1, "H: cold work is possible after the expired slot was cleaned");
+    auto done = early;
+    done.kind = kBoundaryEnd;
+    send(done);
+
+    prepare.request_id = 5;
+    send(prepare);
+    expect(prepare, kBoundaryPrefixPrepare);
+    auto start = prepare;
+    start.kind = kBoundaryPrefixStart;
+    auto stale_start = start;
+    stale_start.prefix_origin = "head-previous-boot";
+    send(stale_start);
+    early.request_id = prepare.request_id;
+    early.pos0 = 3;
+    send(early); // correct position, but no matching Start yet
+    send(start);
+    early.pos0 = 0;
+    send(early); // wrong absolute position even after Start
+
+    BoundaryFrame suffix = early;
+    suffix.kind = kBoundaryRequest;
+    suffix.pos0 = 3;
+    suffix.next_token = {14};
+    send(suffix);
+    BoundaryFrame chunk = suffix;
+    chunk.kind = kBoundaryPrompt;
+    check(boundary_frame_alloc(chunk, 1, {"R"}, {1}), "H: allocated a single-row suffix");
+    chunk.storage[0] = 14.0f;
+    send(chunk);
+    early.pos0 = 4;
+    early.next_token = {15};
+    send(early);
+    expect(early, kBoundaryRows);
+    check(suffix_prefills == 1 && last_compute_pos == 4 && computes == 2 && resets == 4,
+          "H: start uses the restored slot, exact suffix position, and no reset");
+    done.request_id = early.request_id;
+    send(done);
 
     const std::string shutdown = R"({"type":"shutdown","deadline_ms":2000})";
     check(signal.send_frame({shutdown.begin(), shutdown.end()}, err), "H: shutdown sent");
