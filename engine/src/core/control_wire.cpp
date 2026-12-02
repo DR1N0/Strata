@@ -192,6 +192,7 @@ bool control_send_gen(BoundarySocket& sock, const GenFields& f, std::string& err
     j["tokens"] = f.tokens;
     j["max_new"] = f.max_new;
     j["session_id"] = f.session_id;
+    if (!f.frontend_instance_id.empty()) j["frontend_instance_id"] = f.frontend_instance_id;
     return send_json(sock, j, err);
 }
 
@@ -209,6 +210,7 @@ bool gen_from_json(const json& j, GenFields& out, std::string& type_out, std::st
     }
     out.max_new = j.value("max_new", 0);
     out.session_id = j.value("session_id", uint64_t(0));
+    out.frontend_instance_id = j.value("frontend_instance_id", std::string());
     return true;
 }
 }  // namespace
@@ -234,11 +236,12 @@ bool control_send_delta(BoundarySocket& sock, const std::string& request_id, int
 }
 
 bool control_send_done(BoundarySocket& sock, const std::string& request_id, const std::vector<int32_t>& tokens,
-                       std::string& err) {
+                       std::string& err, const PromptTokenStats* stats) {
     json j;
     j["type"] = "done";
     j["request_id"] = request_id;
     j["tokens"] = tokens;
+    if (stats) j["stats"] = {{"reused_tokens", stats->reused}, {"computed_tokens", stats->computed}};
     return send_json(sock, j, err);
 }
 

@@ -223,7 +223,22 @@ size_t boundary_serialize_size(const BoundaryFrame& f) {
     return n;
 }
 
+// Unlike tensor frames, a prefix proposal contains EXACTLY the consumed IDs; never pad a
+// short token vector into a different proposal. Reset has one sentinel row for the wire framing.
+static bool prefix_control_shape(uint16_t kind, uint16_t tensors, int64_t pos, int64_t rows) {
+    if (!boundary_is_prefix_control(kind)) return true;
+    if (tensors != 0 || rows <= 0 || rows > kBoundaryMaxFrameRows) return false;
+    return kind == kBoundaryPrefixReset ? pos == 0 && rows == 1 : pos == rows;
+}
+
 bool boundary_serialize(const BoundaryFrame& f, std::vector<uint8_t>& out, std::string& err) {
+    if (!prefix_control_shape(f.kind, (uint16_t) f.n_tensors, f.pos0, f.rows) ||
+        (boundary_is_prefix_control(f.kind) &&
+         (f.next_token.size() != (size_t) f.rows ||
+          (f.kind == kBoundaryPrefixReset && f.next_token[0] != -1)))) {
+        err = "boundary: invalid prefix control frame";
+        return false;
+    }
     if (f.magic != kBoundaryMagic) {
         err = "boundary: not a frame";
         return false;
@@ -307,8 +322,12 @@ bool boundary_deserialize(const uint8_t* bytes, size_t n, BoundaryFrame& f, std:
         err = "boundary: version " + std::to_string(f.version) + " is not " + std::to_string(kBoundaryVersion);
         return false;
     }
-    if (f.kind > (uint16_t) kBoundaryStart) {
+    if (f.kind > (uint16_t) kBoundaryPrefixReset) {
         err = "boundary: unknown kind " + std::to_string(f.kind);
+        return false;
+    }
+    if (!prefix_control_shape(f.kind, nt, f.pos0, f.rows)) {
+        err = "boundary: invalid prefix control frame";
         return false;
     }
     // `nt == 0` is a TOKEN or REQUEST frame: no tensors, only tokens.  It used to be refused here after being
@@ -347,6 +366,10 @@ bool boundary_deserialize(const uint8_t* bytes, size_t n, BoundaryFrame& f, std:
     }
     if (!r.ok) {
         err = "boundary: truncated tensor table or tokens";
+        return false;
+    }
+    if (f.kind == kBoundaryPrefixReset && f.next_token[0] != -1) {
+        err = "boundary: invalid prefix reset marker";
         return false;
     }
     f.storage.assign((size_t) total, 0.0f);

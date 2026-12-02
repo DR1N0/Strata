@@ -243,6 +243,42 @@ int main() {
         check(at == stream.size(), "stream: consumed exactly the stream");
     }
 
+    section("prefix control framing");
+    {
+        std::string err;
+        std::vector<uint8_t> bytes;
+        for (auto kind : {kBoundaryPrefixPrepare, kBoundaryPrefixMiss, kBoundaryPrefixReset}) {
+            BoundaryFrame f;
+            f.kind = kind;
+            f.request_id = 101;
+            f.session_id = 42;
+            f.pos0 = kind == kBoundaryPrefixReset ? 0 : 3;
+            f.next_token = kind == kBoundaryPrefixReset ? std::vector<int32_t>{-1} : std::vector<int32_t>{11, 12, 13};
+            f.rows = (int64_t) f.next_token.size();
+            check(boundary_serialize(f, bytes, err), "prefix control serializes", err);
+            BoundaryFrame out;
+            check(boundary_deserialize(bytes.data(), bytes.size(), out, err), "prefix control deserializes", err);
+            check(out.kind == f.kind && out.request_id == f.request_id && out.session_id == f.session_id &&
+                  out.pos0 == f.pos0 && out.rows == f.rows && out.n_tensors == 0 && out.next_token == f.next_token,
+                  "prefix control preserves the route and exact token position");
+            auto bad = bytes;
+            bad[34] ^= 0x10;   // pos0, after the fixed routing header
+            check(!boundary_deserialize(bad.data(), bad.size(), out, err), "rejects a conflicting prefix position");
+            f.next_token.pop_back();
+            check(!boundary_serialize(f, bytes, err), "does not pad prefix control tokens");
+        }
+        BoundaryFrame reset;
+        reset.kind = kBoundaryPrefixReset;
+        reset.rows = 1;
+        reset.next_token = {9};
+        check(!boundary_serialize(reset, bytes, err), "rejects a wrong reset marker on write");
+        reset.next_token = {-1};
+        check(boundary_serialize(reset, bytes, err), "writes the canonical reset marker", err);
+        bytes.back() = 0;
+        BoundaryFrame out;
+        check(!boundary_deserialize(bytes.data(), bytes.size(), out, err), "rejects a wrong reset marker on read");
+    }
+
     section("refusals");
     {
         BoundaryFrame f = make_rows_frame(2, 4, 8);

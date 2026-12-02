@@ -7,10 +7,11 @@
 // two are not in the same call stack, only the same address space, which is why this is a meaningful check
 // of the socket-level protocol and not just a function call.
 //
-// Build (POSIX):
-//   clang++ -std=c++20 -O1 -I include -I third_party/strata-llama/vendor -I src/program -pthread \
-//       tools/test_tier1_concurrency.cpp src/core/boundary_wire.cpp src/core/boundary_socket.cpp \
-//       src/core/control_wire.cpp src/core/entry_bridge.cpp -o test_tier1
+// Build (POSIX, from the repository root):
+//   clang++ -std=c++20 -O1 -I engine/include -I engine/third_party/strata-llama/vendor -I engine/src/program \
+//       -pthread tools/test_tier1_concurrency.cpp engine/src/core/boundary_wire.cpp \
+//       engine/src/core/boundary_socket.cpp engine/src/core/control_wire.cpp engine/src/core/entry_bridge.cpp \
+//       -o /tmp/test_tier1
 //
 // Section A: two request_ids interleaved on one connection to a non-bridged (interior-style) stage -
 // proves wire v4's per-request map (stage_worker.hpp) does not let them corrupt each other, and that
@@ -240,23 +241,26 @@ void section_b() {
     cfg.entry_bridge = &bridge;
 
     std::vector<std::string> prefill_calls;   // records what prefill() was handed, for the split-point check
+    std::vector<std::string> trace;
     // The entry bridge self-feeds a sampled token straight back as the next position's input (see
     // stage_worker.hpp) with no real network or compute delay in between, so a cancellation test needs
     // SOME per-position cost or the decode loop finishes before a signal sent from another thread has any
     // chance to land. A real engine has real compute time here; this fake needs to simulate having it.
-    StageWorkerCompute compute = [](int, const BoundaryFrame*, int32_t token, int64_t, BoundaryFrame& out,
+    StageWorkerCompute compute = [&](int, const BoundaryFrame*, int32_t token, int64_t pos, BoundaryFrame& out,
                                     std::string&) {
+        trace.push_back("compute@" + std::to_string(pos) + ":" + std::to_string(token));
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        out.next_token.assign(1, token + 1);   // same deterministic transform as section A
+        out.next_token.assign(1, token + 1);
         out.n_tensors = 0;
         return true;
     };
-    StageWorkerReset reset = [](int, std::string&) { return true; };
-    StageWorkerPrefill prefill = [&](int, const int32_t* tokens, int64_t n, int64_t, const float*, int64_t,
-                                     const StageWorkerEmit&, std::string&) {
+    StageWorkerReset reset = [&](int, std::string&) { trace.push_back("reset"); return true; };
+    StageWorkerPrefill prefill = [&](int, const int32_t* tokens, int64_t n, int64_t pos, const float*, int64_t,
+                                     const std::atomic<bool>*, const StageWorkerEmit&, std::string&) {
         std::string s;
         for (int64_t i = 0; i < n; ++i) s += std::to_string(tokens[i]) + ",";
         prefill_calls.push_back(s);
+        trace.push_back("prefill@" + std::to_string(pos) + ":" + s);
         return true;
     };
 
@@ -284,6 +288,31 @@ void section_b() {
         return json::parse(bytes.begin(), bytes.end());
     };
 
+    // Resume is not enabled on this worker. In particular, a reset control must not look like a
+    // single-position compute frame at pos0=0 and take the only slot ahead of the following gen.
+    BoundaryFrame disabled_reset;
+    disabled_reset.kind = kBoundaryPrefixReset;
+    disabled_reset.request_id = 9000;
+    disabled_reset.session_id = 42;
+    disabled_reset.rows = 1;
+    disabled_reset.next_token = {-1};
+    std::vector<uint8_t> reset_bytes;
+    check(boundary_serialize(disabled_reset, reset_bytes, err) && data_conn.send_frame(reset_bytes, err),
+          "B: sent prefix control to a worker without resume enabled");
+
+    // Separate completed requests, same session and an exact extension of the first prompt.
+    for (const auto& pair : {std::pair{"baseline-a", std::vector<int>{21, 22, 23, 24}},
+                             std::pair{"baseline-b", std::vector<int>{21, 22, 23, 24, 25, 26}}}) {
+        send_json(data_conn, {{"type", "gen"}, {"request_id", pair.first}, {"session_id", 42},
+                              {"tokens", pair.second}, {"max_new", 1}});
+        const auto delta = recv_json();
+        const auto done = recv_json();
+        check(delta.value("type", "") == "delta" && delta.value("request_id", "") == pair.first &&
+              delta.value("token", -1) == pair.second.back() + 1, "R5 baseline: final prompt-token prediction");
+        check(done.value("type", "") == "done" && done.value("request_id", "") == pair.first &&
+              !done.contains("stats"), "R5 baseline: completed with no cache statistics");
+    }
+
     // A 4-token prompt (tokens 1,2,3,4) with max_new=2: prefill must get exactly the first 3 tokens
     // (n - 1), and the first delta must be token 4 + 1 = 5 (the last prompt position's prediction), per
     // the split documented in stage_worker.hpp's gen-handling.
@@ -299,7 +328,6 @@ void section_b() {
     check(delta1.value("type", "") == "delta" && delta1.value("request_id", "") == "req-A" &&
          delta1.value("token", -1) == 5,
          "B: first delta is token 5 (last prompt token 4, + 1)");
-    check(prefill_calls.size() == 1 && prefill_calls[0] == "1,2,3,", "B: prefill() got exactly the first n-1 tokens");
 
     // Sent now, while req-A is still mid-flight (one more position still to go before max_new=2), with
     // `cfg.batch` left at its default of 1 - so there is no free slot for req-B yet. Earlier (Tier 1) this
@@ -388,6 +416,15 @@ void section_b() {
     send_json(signal_conn, sd);
     worker.join();
     check(worker_err.empty(), "B: stage_worker_run returned cleanly: " + worker_err);
+    check(prefill_calls.size() >= 3 && prefill_calls[2] == "1,2,3,", "B: prefill() got exactly the first n-1 tokens");
+    const std::vector<std::string> expected = {
+        "reset", "prefill@0:21,22,23,", "compute@3:24",
+        "reset", "prefill@0:21,22,23,24,25,", "compute@5:26",
+    };
+    for (size_t i = 0; i < std::min(trace.size(), expected.size()); ++i)
+        std::fprintf(stderr, "  R5 baseline %zu: %s\n", i, trace[i].c_str());
+    check(trace.size() >= expected.size() && std::equal(expected.begin(), expected.end(), trace.begin()),
+          "R5 baseline: the next gen for the same session calls reset and prefills from position zero");
 }
 
 // ---- Section C: EntryBridge::admit's capacity limit, in isolation -----------------------------------
@@ -683,6 +720,7 @@ void section_e() {
     sent.tokens = {1, 2, 3};
     sent.max_new = 4;
     sent.session_id = 0xDEADBEEFCAFEULL;
+    sent.frontend_instance_id = "frontend-verified-1";
     check(control_send_gen(client_side, sent, err), "E: control_send_gen: " + err);
 
     GenFields got;
@@ -690,6 +728,7 @@ void section_e() {
     check(control_recv_gen(server_side, got, type, err), "E: control_recv_gen: " + err);
     check(type == "gen", "E: type is gen");
     check(got.request_id == sent.request_id, "E: request_id round-trips");
+    check(got.frontend_instance_id == sent.frontend_instance_id, "E: frontend identity round-trips");
     check(got.session_id == sent.session_id,
          "E: session_id round-trips (" + std::to_string(got.session_id) + " vs " +
              std::to_string(sent.session_id) + ")");
@@ -704,6 +743,18 @@ void section_e() {
     GenFields zero_got;
     check(control_recv_gen(server_side, zero_got, type, err), "E: control_recv_gen (session_id 0): " + err);
     check(zero_got.session_id == 0, "E: session_id 0 round-trips as 0, not some other default");
+    check(zero_got.frontend_instance_id.empty(), "E: raw token request has no frontend identity");
+
+    const PromptTokenStats cold{0, 3};
+    check(control_send_done(server_side, sent.request_id, {4}, err, &cold), "E: sends measured zero reuse");
+    std::vector<uint8_t> bytes;
+    check(client_side.recv_frame(bytes, err, 1 << 20), "E: receives measured done");
+    const json done = json::parse(bytes.begin(), bytes.end());
+    check(done.at("stats") == json{{"reused_tokens", 0}, {"computed_tokens", 3}},
+          "E: reported zero is present on the wire");
+    check(control_send_done(server_side, zero_sent.request_id, {2}, err), "E: sends done without metrics");
+    check(client_side.recv_frame(bytes, err, 1 << 20), "E: receives unmeasured done");
+    check(!json::parse(bytes.begin(), bytes.end()).contains("stats"), "E: unmeasured done omits stats");
 }
 
 // ---- Section F: a cancel is resolved by the id it NAMES, not by whatever is current ---------------

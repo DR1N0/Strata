@@ -535,6 +535,11 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
                         drop_frame(err.c_str());
                         continue;
                     }
+                    if (boundary_is_prefix_control(in.kind)) {
+                        // Prefix control must never fall through to tensor/prompt computation.
+                        drop_frame("prefix resume is not enabled");
+                        continue;
+                    }
                     have_in = true;
                 } else if (c.entry_bridge == nullptr) {
                     drop_frame("not a BoundaryFrame, and this stage has no bridge to read JSON from");

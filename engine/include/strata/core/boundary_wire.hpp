@@ -90,7 +90,15 @@ enum BoundaryKind : uint16_t {
     kBoundaryReady = 4,     ///< every stage is up; travels the ring once
     kBoundaryRequest = 5,   ///< the prompt itself: `next_token` holds it, `rows` is its length, `pos0` is max_new
     kBoundaryStart = 6,     ///< the same Request, echoed around the ring so each stage starts on the same prompt
+    // Worker-to-worker control messages for prefix reuse. They carry no boundary tensors.
+    kBoundaryPrefixPrepare = 7, ///< exact prefix in next_token; pos0 is the first position to compute
+    kBoundaryPrefixMiss = 8,    ///< the same proposal, marked unusable by a stage
+    kBoundaryPrefixReset = 9,   ///< discard this attempt and reset for a full prompt read
 };
+
+inline constexpr bool boundary_is_prefix_control(uint16_t kind) {
+    return kind >= kBoundaryPrefixPrepare && kind <= kBoundaryPrefixReset;
+}
 
 /// One tensor of a boundary: a name its consumer matches on, a shape, and the floats.
 ///

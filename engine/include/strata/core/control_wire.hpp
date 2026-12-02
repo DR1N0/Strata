@@ -127,6 +127,7 @@ struct GenFields {
     // simply travels unread by this stage's own compute either way (see stage_worker.hpp for where it
     // is written into the boundary frame instead of acted on here).
     uint64_t session_id = 0;
+    std::string frontend_instance_id; // empty for callers without a verified text frontend
 };
 bool control_send_gen(BoundarySocket& sock, const GenFields& f, std::string& err);
 /// `type_out` lets a caller peek what arrived without guessing; a non-"gen" message here is a protocol
@@ -139,11 +140,13 @@ bool control_parse_gen(const std::vector<uint8_t>& bytes, GenFields& out, std::s
 
 bool control_send_delta(BoundarySocket& sock, const std::string& request_id, int32_t token, std::string& err);
 
-/// `tokens` is the whole completion, matching engine.md's `done` shape; `stats` is intentionally omitted
-/// here - the entry bridge does not yet have anything worth reporting beyond what BoundaryFrame's own
-/// StageWorkerStats already logs server-side, and a half-filled stats object would be worse than none.
+struct PromptTokenStats {
+    int64_t reused = 0;
+    int64_t computed = 0;
+};
+/// `tokens` is the whole completion; omit cache stats if this path did not measure them.
 bool control_send_done(BoundarySocket& sock, const std::string& request_id, const std::vector<int32_t>& tokens,
-                       std::string& err);
+                       std::string& err, const PromptTokenStats* stats = nullptr);
 
 bool control_send_error(BoundarySocket& sock, const std::string& request_id, const std::string& code,
                         const std::string& message, std::string& err);
