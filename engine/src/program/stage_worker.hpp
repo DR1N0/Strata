@@ -191,9 +191,11 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
     // relocates an existing element's storage on an unrelated insert or erase, and this is the only thread
     // that ever erases from `request_slot` or flips `occupied` off.
     struct SnapshotAttempt {
-        SnapshotAttempt(BoundaryFrame message, size_t count) : track(std::move(message)), committed(count) {}
+        SnapshotAttempt(BoundaryFrame message, size_t count)
+            : track(std::move(message)), committed(count), reused(count) {}
         BoundaryFrame track;
         size_t committed = 0;
+        size_t reused = 0;
         bool input_matched = true;
         bool captured = false;
         bool sampled = false;
@@ -1391,7 +1393,15 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
                         continue;
                     }
                 }
-                if (!control_send_done(link, tectonic_id, tokens_so_far, err)) return false;
+                PromptTokenStats prompt_stats;
+                const bool measured = st.snapshot && st.snapshot->sampled;
+                if (measured) {
+                    prompt_stats.reused = (int64_t) st.snapshot->reused;
+                    // The last prompt token is always evaluated as the first verifier input.
+                    prompt_stats.computed = st.snapshot->track.pos0 + 1 - prompt_stats.reused;
+                }
+                if (!control_send_done(link, tectonic_id, tokens_so_far, err, measured ? &prompt_stats : nullptr))
+                    return false;
                 if (!finish_snapshot(in.request_id, true)) return false;
                 c.entry_bridge->release(in.request_id);
                 // Tell the downstream too: it has no entry bridge and no other way to learn this request is

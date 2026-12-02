@@ -489,6 +489,9 @@ void run_ring(const std::string& name, Resume resume, int64_t last, bool armed =
         require(done.value("type", "") == std::string("done") && done.value("request_id", "") == request &&
                 done.value("tokens", std::vector<int32_t>{}) == std::vector<int32_t>{sample}, "head reports done");
         if (armed) {
+            const auto stats = done.value("stats", json::object());
+            require(stats.value("reused_tokens", -1) == first && stats.value("computed_tokens", -1) == last + 1 - first,
+                    "done reports actual shared prefix and computed prompt, not summed by stage");
             const auto publish = receive(head, kBoundaryPrefixPublish, "publish after done and before END");
             check_terminal(publish.frame);
             await(head_capture.publications, 1, "head publishes once after completion");
@@ -501,6 +504,8 @@ void run_ring(const std::string& name, Resume resume, int64_t last, bool armed =
                     require(tail_capture.published_request.load() == request_id, "tail publishes the matching candidate");
                 }
             }
+        } else {
+            require(!done.contains("stats"), "untracked requests do not invent cache statistics");
         }
         const auto end = receive(head, kBoundaryEnd, "terminal boundary frame");
         require(end.frame.request_id == request_id, "end closes the same ring request");

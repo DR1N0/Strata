@@ -77,6 +77,7 @@
 #include "strata/core/boundary_wire.hpp"
 #include "strata/core/boundary_socket.hpp"
 #include "stage_worker.hpp"
+#include "stage_snapshot_cache.hpp"
 #include "strata/core/weights.hpp"
 #include "strata/prefill/moe_fp4_tc.hpp"
 #include "strata/quant/nvfp4_recipe.hpp"
@@ -789,6 +790,7 @@ struct Options {
     // flag fell through to a different top-level mode silently instead of failing loudly. See the --tectonic
     // dispatch below for the hard-error check this buys.
     bool tectonic = false;
+    unsigned tectonic_prefix_cache_mib = 0;
     // Tectonic: the daemon's data connection (gen/delta/done/error and the hello handshake). A PORT, not
     // HOST:PORT: both connections here are loopback, the host is always 127.0.0.1, and the old endpoint form
     // was left over from an "engine might be somewhere else" assumption that never held (ADR 0009).
@@ -1559,7 +1561,9 @@ void usage() {
                  "  --worker-data-port P   port the daemon listens on for this engine's reverse data connection (loopback)\n"
                  "  --worker-signal-port P port the daemon listens on for the second, signal-only connection (loopback)\n"
                  "  --instance-id ID     this engine instance's id, so a stray process on a reused port is not mistaken\n"
-                 "                       for the one the daemon just started\n");
+                 "                       for the one the daemon just started\n"
+                 "  --tectonic-prefix-cache-mib N  experimental host snapshot budget per stage (0 = off).\n"
+                 "                       Configure both ends of a fixed two-stage, serial Tectonic route.\n");
 }
 
 // --lookup-chain: the context's last tokens for the draft sources (at most 64), the MTP's pending drafts last
@@ -3944,6 +3948,16 @@ int main(int argc, char** argv) {
         // Tectonic: --tectonic is the mode switch; see its field comment above for why it is separate from
         // --worker-data-port instead of the old single "--agent HOST:PORT" that was both at once.
         else if (a == "--tectonic") o.tectonic = true;
+        else if (a == "--tectonic-prefix-cache-mib") {
+            const std::string_view value = next("--tectonic-prefix-cache-mib");
+            unsigned mib = 0;
+            const auto result = std::from_chars(value.data(), value.data() + value.size(), mib);
+            if (result.ec != std::errc{} || result.ptr != value.data() + value.size() || mib > 8192) {
+                std::fprintf(stderr, "strata generate: --tectonic-prefix-cache-mib needs an integer in [0,8192]\n");
+                return 2;
+            }
+            o.tectonic_prefix_cache_mib = mib;
+        }
         else if (a == "--worker-data-port") o.worker_data_port = std::atoi(next("--worker-data-port"));
         else if (a == "--worker-signal-port") o.worker_signal_port = std::atoi(next("--worker-signal-port"));
         else if (a == "--instance-id") o.instance_id = next("--instance-id");
@@ -4835,6 +4849,10 @@ int main(int argc, char** argv) {
                              (long long) o.conversation_cache_min_free_mib);
             }
         }
+    }
+    if (o.tectonic_prefix_cache_mib && (!o.tectonic || o.serve || o.batch > 1 || o.vision || !o.layer_split.empty())) {
+        std::fprintf(stderr, "strata generate: prefix snapshots need text --tectonic with one worker slot and no local layer split\n");
+        return 2;
     }
     if (o.serve && o.conversation_cache_mib > 0 && (o.prompt_cache == 0 || o.conversation_cache_slots == 0))
         std::fprintf(stderr, "strata serve: warning: conversation caching is disabled by %s\n",
@@ -24096,6 +24114,17 @@ int main(int argc, char** argv) {
     // name (--listen/--downstream/--orch) was removed; "ring" here would now just mean the state machine.
     // T=1 includes prompt positions: a correctness baseline; batched prefill is a later optimization.
     if (o.tectonic) {
+        if (o.tectonic_prefix_cache_mib) {
+            const bool head = o.layer_begin == 0 && o.layer_end > 0 && o.layer_end < g.n_layers;
+            const bool tail = o.layer_begin > 0 && o.layer_begin < g.n_layers && o.layer_end == g.n_layers;
+            if ((!head && !tail) || o.batch > 1 || multi_gpu || o.native_shards.empty() ||
+                strata::core::qsa_kv_elastic() || park_async_env() || std::getenv("STRATA_CKPT_ASYNC") ||
+                std::getenv("STRATA_PARK_VRAM_MIB") || std::getenv("STRATA_CKPT_VRAM_SLOTS")) {
+                std::fprintf(stderr, "stage: prefix snapshots need a native head or tail of a fixed two-stage ring, "
+                                     "one slot, and nonelastic K/V without async or VRAM snapshot staging\n");
+                return 2;
+            }
+        }
         // Tectonic: --tectonic chose this branch; everything it needs is a hard error here rather than a
         // silent fall-through to a different mode. This is the point of splitting the mode switch from its
         // parameters - see the --tectonic field comment.
@@ -24534,6 +24563,64 @@ int main(int argc, char** argv) {
         wc.is_eos = [&](int32_t token) -> bool {
             return o.stop_eos && std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) token) != o.eos_ids.end();
         };
+        // This cache belongs to one worker deployment. The shared snapshot APIs own the image
+        // format; only the socket worker's normal-completion callback makes an image reusable.
+        strata::program::StageSnapshotCache snapshots((size_t) o.tectonic_prefix_cache_mib << 20);
+        std::string active_frontend;
+        if (o.tectonic_prefix_cache_mib) {
+            using strata::program::StageSnapshotKey;
+            using namespace strata::core;
+            wc.prefix_tail_hi = g.n_layers;
+            wc.prefix_model_fingerprint = boundary_model_fingerprint(
+                g.n_layers, g.n_embd, g.hc, g.n_expert, g.n_expert_used, stage_identity.c_str());
+            auto key_for = [&](const BoundaryFrame& f) -> StageSnapshotKey {
+                return {f.session_id, f.prefix_origin, o.layer_begin == 0 ? active_frontend : std::string{}};
+            };
+            // Store a copy of the key function: the lambdas run after leaving this block.
+            if (o.layer_begin == 0) {
+                wc.prefix_candidate = [&](const GenFields& gf) -> int64_t {
+                    active_frontend = gf.frontend_instance_id;
+                    if (gf.tokens.size() > (size_t) kBoundaryMaxFrameRows + 1) return 0;
+                    return snapshots.prefix({gf.session_id, wc.instance_id, active_frontend}, gf.tokens);
+                };
+            }
+            wc.prefix_restore = [&, key_for](int slot, const BoundaryFrame& f, const std::atomic<bool>& cancelled) {
+                if (f.model_fingerprint != wc.prefix_model_fingerprint || f.pos0 <= 0 ||
+                    f.pos0 >= ss.max_cells || cancelled.load(std::memory_order_relaxed)) return false;
+                const auto* image = snapshots.exact(key_for(f), f.next_token);
+                if (!image) return false;
+                std::string why;
+                // Restore into solo, never a numbered decode slot. The existing first
+                // verifier step will commit solo state and prime the clean numbered slot.
+                if (!reset_stage(slot, why) ||
+                    conversation_snapshot_restore(*image, ss, g, nullptr, why) != ConversationRestore::restored ||
+                    cudaDeviceSynchronize() != cudaSuccess) {
+                    std::fprintf(stderr, "stage: prefix restore declined: %s\n", why.c_str());
+                    return false; // worker requires verified reset before any cold read
+                }
+                return !cancelled.load(std::memory_order_relaxed);
+            };
+            wc.prefix_capture = [&, key_for](int slot, const BoundaryFrame& f) -> std::function<void()> {
+                if (slot != 0 || slot_primed[0] || f.model_fingerprint != wc.prefix_model_fingerprint) return {};
+                try {
+                    const std::vector<ConversationImageKey> images;
+                    const std::vector<ConversationCheckpoint> checkpoints;
+                    const ConversationView view{f.next_token, images, checkpoints, false};
+                    size_t estimate = 0;
+                    std::string why;
+                    if (!conversation_snapshot_capture_bytes({}, view, ss, g, nullptr, estimate, why) ||
+                        !snapshots.can_capture(estimate)) return {};
+                    SavedConversation image;
+                    if (!conversation_snapshot_save(image, view, ss, g, nullptr, why)) {
+                        std::fprintf(stderr, "stage: skipping prefix snapshot: %s\n", why.c_str());
+                        return {};
+                    }
+                    return snapshots.prepare(key_for(f), std::move(image));
+                } catch (const std::bad_alloc&) {
+                    return {}; // cache pressure never fails generation
+                }
+            };
+        }
         ok = strata::program::stage_worker_run(wc, compute_stage, reset_stage, prefill_stage,
                                                &worker_stats, err);
         if (!ok) std::fprintf(stderr, "stage: %s\n", err.c_str());
