@@ -71,6 +71,9 @@ struct StageWorkerConfig {
     std::function<bool(int slot, const core::BoundaryFrame&, const std::atomic<bool>&)> prefix_restore;
     // Test-only head policy: provide one candidate position on a pinned two-stage path.
     std::function<int64_t(const core::GenFields&)> prefix_candidate;
+    // Capture runs before the first verifier input, with all earlier prompt inputs committed.
+    // The returned operation owns an unpublished snapshot; dropping it discards the snapshot.
+    std::function<std::function<void()>(int slot, const core::BoundaryFrame&)> prefix_capture;
     int64_t prefix_tail_hi = 0;
     uint64_t prefix_model_fingerprint = 0;
     std::chrono::milliseconds prefix_lease{5000};
@@ -187,9 +190,21 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
     // `SlotState&`/`*` obtained under the lock stays valid without holding it further: neither container
     // relocates an existing element's storage on an unrelated insert or erase, and this is the only thread
     // that ever erases from `request_slot` or flips `occupied` off.
+    struct SnapshotAttempt {
+        SnapshotAttempt(BoundaryFrame message, size_t count) : track(std::move(message)), committed(count) {}
+        BoundaryFrame track;
+        size_t committed = 0;
+        bool input_matched = true;
+        bool captured = false;
+        bool sampled = false;
+        std::function<void()> publish;
+    };
     struct SlotState {
         bool occupied = false;
         bool prefix_reserved = false; // guarded by state_mu; never use current-slot cancel for this
+        bool completion_claimed = false; // guarded by state_mu; a later cancel must not be accepted
+        std::optional<SnapshotAttempt> snapshot;
+        std::optional<BoundaryFrame> restored_prefix; // exact IDs and origin recorded at Start
         int64_t pf_n = -1, pf_elems = 0, pf_start = 0;
         int64_t prefix_next_pos = -1;
         uint64_t prefix_session = 0;
@@ -200,6 +215,7 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
     std::mutex state_mu;
     std::vector<SlotState> slot_state((size_t) std::max(1, c.batch));
     std::unordered_map<uint64_t, int> request_slot;   // request_id -> index into slot_state
+    std::deque<std::pair<std::string, uint64_t>> ended_snapshots; // main thread only
     // Which request_id the main loop most recently started a position for. Call only while holding
     // state_mu. A `cancel` on the signal connection names a Tectonic-level STRING request_id
     // (SignalMessage::request_id) that this loop has no way to resolve to a wire request_id - only the
@@ -220,6 +236,8 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
         int idx;
         if (it != request_slot.end()) {
             idx = it->second;
+            // Prefix tracking reserved this slot before position zero. Do not lose an accepted cancel.
+            if (slot_state[(size_t) idx].snapshot) return idx;
         } else {
             idx = -1;
             for (size_t i = 0; i < slot_state.size(); ++i) {
@@ -231,6 +249,8 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
         }
         SlotState& st = slot_state[(size_t) idx];
         st.prefix_reserved = false;
+        st.completion_claimed = false;
+        st.restored_prefix.reset();
         st.pf_n = -1;
         st.pf_elems = 0;
         st.pf_start = 0;
@@ -253,7 +273,14 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
     auto release_slot = [&](uint64_t rid) {
         auto it = request_slot.find(rid);
         if (it == request_slot.end()) return;
-        slot_state[(size_t) it->second].occupied = false;
+        auto& st = slot_state[(size_t) it->second];
+        if (st.snapshot) {
+            ended_snapshots.emplace_back(std::move(st.snapshot->track.prefix_origin), rid);
+            if (ended_snapshots.size() > 64) ended_snapshots.pop_front();
+            st.snapshot.reset();
+        }
+        st.restored_prefix.reset();
+        st.occupied = false;
         request_slot.erase(it);
     };
 
@@ -362,7 +389,7 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
                             auto& slot = slot_state[(size_t) it->second];
                             // A prepared tail has no mapping for the signal's string ID yet. An
                             // unrelated cancel must not clear it by guessing the current slot.
-                            if (!slot.prefix_reserved) {
+                            if (!slot.prefix_reserved && !slot.completion_claimed) {
                                 slot.cancelled.store(true, std::memory_order_relaxed);
                                 known = true;
                             }
@@ -409,6 +436,48 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
         return true;
     };
 
+    auto finish_snapshot = [&](uint64_t rid, bool success) -> bool {
+        int slot;
+        {
+            std::lock_guard<std::mutex> lock(state_mu);
+            slot = find_slot(rid);
+        }
+        if (slot < 0 || !slot_state[(size_t) slot].snapshot) return true;
+        auto attempt = std::move(*slot_state[(size_t) slot].snapshot);
+        slot_state[(size_t) slot].snapshot.reset();
+        if (success) {
+            if (attempt.publish && attempt.sampled) {
+                attempt.track.kind = kBoundaryPrefixPublish;
+                if (!send(attempt.track)) return false;
+                attempt.publish();
+            }
+        } else {
+            attempt.track.kind = kBoundaryPrefixAbort;
+            if (!send(attempt.track)) return false;
+        }
+        return true;
+    };
+    auto abort_failed_head = [&](uint64_t rid) {
+        if (!c.entry_bridge) return;
+        auto reason = std::move(err);
+        (void) finish_snapshot(rid, false);   // best effort if transport itself failed
+        err = std::move(reason);
+    };
+    // Only successful prompt operations advance the captured token boundary. Earlier warm IDs
+    // count only after Start, and the final prompt token is always the first verifier input.
+    auto note_prefill = [&](SlotState& st, int64_t pos, const int32_t* tokens, int64_t count) {
+        if (!st.snapshot || !st.snapshot->input_matched) return;
+        auto& attempt = *st.snapshot;
+        const auto& expected = attempt.track.next_token;
+        if (pos < 0 || (uint64_t) pos != attempt.committed || attempt.committed > expected.size() ||
+            count <= 0 || (uint64_t) count > expected.size() - attempt.committed ||
+            !std::equal(tokens, tokens + count, expected.begin() + attempt.committed)) {
+            attempt.input_matched = false;
+            return;
+        }
+        attempt.committed += (size_t) count;
+    };
+
     // Tectonic (real cross-machine evidence, 2026-11-21): the per-position was_cancelled check below
     // only ever runs when a frame for THAT SAME request_id arrives - fine for a cancel racing a still-
     // flowing decode, but an explicit cancel (as opposed to a disconnect this loop's upstream notices on
@@ -432,6 +501,7 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
         for (uint64_t rid : to_close) {
             std::string tectonic_id;
             if (c.entry_bridge != nullptr && c.entry_bridge->resolve(rid, tectonic_id)) {
+                if (!finish_snapshot(rid, false)) return false;
                 if (!control_send_error(link, tectonic_id, "cancelled", "request cancelled", err)) return false;
                 c.entry_bridge->release(rid);
                 std::fprintf(stderr, "worker: cancelled request %llu (%s) while idle (no further frame was coming)\n",
@@ -574,11 +644,36 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
         prepared.reset();
         return true;
     };
+    const bool prefix_head = c.lo == 0 && c.batch == 1 && c.entry_bridge && c.prefix_candidate &&
+                             c.prefix_restore && c.prefix_tail_hi > c.hi && !c.instance_id.empty() && reset && prefill;
     std::vector<BoundaryFrame> pending;
-    auto queue_gen = [&](const GenFields& gf, uint64_t rid, int64_t resume_at) {
+    auto queue_gen = [&](const GenFields& gf, uint64_t rid, int64_t resume_at) -> bool {
         // Prefill the prefix/suffix up to (but never including) the final input token. The
         // verifier consumes that token as its first sample-bearing position, cold or warm.
         const int64_t last = (int64_t) gf.tokens.size() - 1;
+        if (prefix_head && c.prefix_capture && !gf.frontend_instance_id.empty() && last > 0 &&
+            last <= kBoundaryMaxFrameRows) {
+            BoundaryFrame track;
+            track.kind = kBoundaryPrefixTrack;
+            track.request_id = rid;
+            track.session_id = gf.session_id;
+            track.prefix_origin = c.instance_id;
+            track.model_fingerprint = c.prefix_model_fingerprint;
+            track.layer_begin = c.lo;
+            track.layer_end = c.hi;
+            track.pos0 = track.rows = last;
+            track.next_token.assign(gf.tokens.begin(), gf.tokens.end() - 1);
+            {
+                std::lock_guard<std::mutex> lock(state_mu);
+                int slot = find_slot(rid);
+                if (slot < 0) slot = ensure_slot(rid);
+                if (slot < 0) { err = "worker: no slot for prefix capture"; return false; }
+                slot_state[(size_t) slot].snapshot.emplace(SnapshotAttempt{track, (size_t) resume_at});
+                current_request_id = rid;
+                have_current = true;
+            }
+            if (!send(track)) return false;
+        }
         if (resume_at < last) {
             BoundaryFrame prompt;
             prompt.kind = kBoundaryPrompt;
@@ -597,10 +692,8 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
         first.rows = 1;
         first.next_token.assign(1, gf.tokens.back());
         pending.push_back(std::move(first));
+        return true;
     };
-
-    const bool prefix_head = c.lo == 0 && c.batch == 1 && c.entry_bridge && c.prefix_candidate &&
-                             c.prefix_restore && c.prefix_tail_hi > c.hi && !c.instance_id.empty() && reset && prefill;
     using PrefixClock = PrefixResumeBarrier::Clock;
     using PrefixAction = PrefixResumeBarrier::Action;
     struct HeadPrefix {
@@ -650,6 +743,62 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
         return true;
     };
     auto handle_prefix_control = [&](BoundaryFrame& frame) -> bool {
+        if (boundary_is_prefix_lifecycle(frame.kind)) {
+            if (!prefix_receiver || !c.prefix_capture || prepared || frame.layer_begin != 0 ||
+                frame.layer_end != c.lo || frame.model_fingerprint != c.prefix_model_fingerprint) return true;
+            if (frame.kind == kBoundaryPrefixTrack &&
+                std::find(ended_snapshots.begin(), ended_snapshots.end(),
+                          std::pair{frame.prefix_origin, frame.request_id}) != ended_snapshots.end()) return true;
+            int slot;
+            bool new_reservation = false;
+            {
+                std::lock_guard<std::mutex> lock(state_mu);
+                slot = find_slot(frame.request_id);
+                if (slot < 0 && frame.kind == kBoundaryPrefixTrack && request_slot.empty()) {
+                    slot = ensure_slot(frame.request_id);
+                    new_reservation = slot >= 0;
+                }
+            }
+            if (slot < 0) return true;
+            auto& st = slot_state[(size_t) slot];
+            if (frame.kind == kBoundaryPrefixTrack) {
+                if (st.snapshot || (!new_reservation && !st.restored_prefix)) return true;
+                size_t restored = 0;
+                if (st.prefix_next_pos >= 0) {
+                    if (!st.restored_prefix) return true;
+                    const auto& prefix = *st.restored_prefix;
+                    if (frame.session_id != prefix.session_id || frame.prefix_origin != prefix.prefix_origin ||
+                        frame.model_fingerprint != prefix.model_fingerprint ||
+                        frame.next_token.size() < prefix.next_token.size() ||
+                        !std::equal(prefix.next_token.begin(), prefix.next_token.end(), frame.next_token.begin())) return true;
+                    restored = prefix.next_token.size();
+                }
+                st.snapshot.emplace(SnapshotAttempt{std::move(frame), restored});
+                // The head will send a fully tagged abort; don't guess this request from a
+                // legacy signal containing only the Tectonic-level string ID.
+                std::lock_guard<std::mutex> lock(state_mu);
+                st.prefix_reserved = true;
+                return true;
+            }
+            if (!st.snapshot) return true;
+            auto& attempt = *st.snapshot;
+            const auto& track = attempt.track;
+            if (frame.prefix_origin != track.prefix_origin || frame.session_id != track.session_id ||
+                frame.pos0 != track.pos0 || frame.next_token != track.next_token) return true;
+            if (frame.kind == kBoundaryPrefixPublish) {
+                if (attempt.sampled && attempt.publish) {
+                    auto publish = std::move(attempt.publish);
+                    publish();
+                }
+            } else {
+                const auto rid = frame.request_id;
+                remember_cancelled(rid);
+                std::lock_guard<std::mutex> lock(state_mu);
+                release_slot(rid);
+                if (have_current && current_request_id == rid) have_current = false;
+            }
+            return true;
+        }
         if (prefix_head) {
             if (!head) return true; // delayed control after a terminal decision
             if (!poll_prefix_head()) return false;
@@ -665,7 +814,7 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
             case PrefixAction::reset_path:
                 return prepare_reset();
             case PrefixAction::start_cold:
-                queue_gen(head->gen, original.request_id, 0);
+                if (!queue_gen(head->gen, original.request_id, 0)) return false;
                 head.reset();
                 return true;
             case PrefixAction::start_suffix: {
@@ -676,7 +825,7 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
                 auto& slot = slot_state[(size_t) head->slot];
                 slot.prefix_next_pos = original.pos0;
                 slot.prefix_session = original.session_id;
-                queue_gen(head->gen, original.request_id, original.pos0);
+                if (!queue_gen(head->gen, original.request_id, original.pos0)) return false;
                 head.reset();
                 return true;
             }
@@ -704,6 +853,7 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
                 auto& slot = slot_state[(size_t) prepared->slot];
                 slot.prefix_next_pos = proposal.pos0;
                 slot.prefix_session = proposal.session_id;
+                if (c.prefix_capture) slot.restored_prefix = proposal;
                 // The calculation slot is now owned by the original request, not the lease.
                 // Preserve the reservation flag until release: exact named cancel is not wired for this path.
                 retire_prefix();
@@ -783,6 +933,10 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
                         }
                         if (slot >= 0) {
                             auto& st = slot_state[(size_t) slot];
+                            if (st.snapshot && in.session_id != st.snapshot->track.session_id) {
+                                drop_frame("work does not match the tracked snapshot session");
+                                continue;
+                            }
                             const bool supported_kind = in.kind == kBoundaryRequest || in.kind == kBoundaryPrompt ||
                                                         in.kind == kBoundaryRows || in.kind == kBoundaryEnd;
                             if (st.prefix_next_pos >= 0 && (!supported_kind || in.session_id != st.prefix_session ||
@@ -850,11 +1004,11 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
                                         std::lock_guard<std::mutex> state_lock(state_mu);
                                         release_slot(wire_id);
                                     } else {
-                                        queue_gen(gf, wire_id, 0);
+                                        if (!queue_gen(gf, wire_id, 0)) return false;
                                     }
                                 }
                             } else {
-                                queue_gen(gf, wire_id, 0);
+                                if (!queue_gen(gf, wire_id, 0)) return false;
                             }
                         }
                     }
@@ -943,10 +1097,13 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
                     drop_frame("a prompt chunk frame carries no usable R");
                     continue;
                 }
-                if (st->prefix_next_pos >= 0 && (r->rows > st->pf_n - (st->prefix_next_pos - st->pf_start) ||
-                    (st->pf_elems != 0 && st->pf_elems != r->elems_per_row))) {
-                    drop_frame("prefix suffix chunk exceeds its declared shape");
-                    continue;
+                if (st->prefix_next_pos >= 0 || st->snapshot) {
+                    const int64_t received = st->pf_elems == 0 ? 0 : (int64_t) st->pf_rows.size() / st->pf_elems;
+                    if (in.pos0 != st->pf_start + received || r->rows > st->pf_n - received ||
+                        (st->pf_elems != 0 && st->pf_elems != r->elems_per_row)) {
+                        drop_frame("tracked prompt chunk does not match its declared position or shape");
+                        continue;
+                    }
                 }
                 if (st->pf_elems == 0) st->pf_elems = r->elems_per_row;
                 st->pf_rows.insert(st->pf_rows.end(), r->host, r->host + r->floats());
@@ -977,6 +1134,7 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
                     st->pf_n = -1; st->pf_rows.clear(); st->pf_elems = 0;
                 }
                 if (!ok) return false;
+                note_prefill(*st, st->pf_start, st->pf_tokens.data(), (int64_t) st->pf_tokens.size());
                 // No ack here: nothing downstream waits for one (entry sends the first decode frame right after
                 // its own prefill, not after hearing from this stage), and the mesh relay forwards every
                 // boundary-shaped frame it sees - a stray kBoundaryReady would reach entry's own dispatch and be
@@ -985,7 +1143,8 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
             }
         }
         // A prompt frame carries the whole prompt, so the chunking is the engine's rather than the wire's.
-        if (prefill && in.kind == kBoundaryPrompt && (in.rows > 1 || (prefix_head && in.pos0 > 0))) {
+        if (prefill && in.kind == kBoundaryPrompt && (in.rows > 1 ||
+            (prefix_head && (in.pos0 > 0 || c.prefix_capture)))) {
             int slot = -1;
             if (in.pos0 == 0) {
                 {
@@ -1032,6 +1191,13 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
             }
             if (!prefill_ok) {
                 if (err == "cancelled") {
+                    std::string tectonic_id;
+                    if (c.prefix_capture && c.entry_bridge && c.entry_bridge->resolve(in.request_id, tectonic_id)) {
+                        if (!finish_snapshot(in.request_id, false) ||
+                            !control_send_error(link, tectonic_id, "cancelled", "request cancelled", err)) return false;
+                        c.entry_bridge->release(in.request_id);
+                        remember_cancelled(in.request_id);
+                    }
                     // The upstream abandoned this request mid-prefill. Stop this slot, free it, and keep
                     // the engine - dying here would take every other in-flight request with it.
                     std::fprintf(stderr, "worker: prefill of request_id=%llu stopped early (cancelled)\n",
@@ -1041,12 +1207,14 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
                         std::lock_guard<std::mutex> lock(state_mu);
                         release_slot(in.request_id);
                     }
-                    forget_cancelled(in.request_id);
+                    if (!c.prefix_capture) forget_cancelled(in.request_id);
                     err.clear();
                     continue;
                 }
+                abort_failed_head(in.request_id);
                 return false;
             }
+            note_prefill(slot_state[(size_t) slot], in.pos0, in.next_token.data(), in.rows);
             if (stats) {
                 stats->positions += in.rows;
                 stats->prompt_positions += in.rows;
@@ -1064,6 +1232,7 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
             if (c.entry_bridge != nullptr && c.lo == 0) {
                 std::string tectonic_id;
                 if (c.entry_bridge->resolve(in.request_id, tectonic_id)) {
+                    if (!finish_snapshot(in.request_id, false)) return false;
                     if (!control_send_error(link, tectonic_id, "cancelled", "request cancelled", err)) return false;
                     c.entry_bridge->release(in.request_id);
                 }
@@ -1148,6 +1317,7 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
             // own, so it does not need a new BoundaryKind to tell a cancellation apart from a normal finish.
             std::string tectonic_id;
             if (c.entry_bridge != nullptr && c.entry_bridge->resolve(in.request_id, tectonic_id)) {
+                if (!finish_snapshot(in.request_id, false)) return false;
                 if (!control_send_error(link, tectonic_id, "cancelled", "request cancelled", err)) return false;
                 c.entry_bridge->release(in.request_id);
                 std::fprintf(stderr, "worker: cancelled request %llu (%s) at position %lld\n",
@@ -1203,7 +1373,26 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
                 if (!control_send_delta(link, tectonic_id, sampled, err)) return false;
             }
             if (!more) {
+                auto& st = slot_state[(size_t) slot];
+                if (st.snapshot) {
+                    bool cancel_won;
+                    {
+                        std::lock_guard<std::mutex> lock(state_mu);
+                        cancel_won = st.cancelled.load(std::memory_order_relaxed);
+                        if (!cancel_won) st.completion_claimed = true;
+                    }
+                    if (cancel_won) {
+                        if (!finish_snapshot(in.request_id, false) ||
+                            !control_send_error(link, tectonic_id, "cancelled", "request cancelled", err)) return false;
+                        c.entry_bridge->release(in.request_id);
+                        remember_cancelled(in.request_id);
+                        std::lock_guard<std::mutex> lock(state_mu);
+                        release_slot(in.request_id);
+                        continue;
+                    }
+                }
                 if (!control_send_done(link, tectonic_id, tokens_so_far, err)) return false;
+                if (!finish_snapshot(in.request_id, true)) return false;
                 c.entry_bridge->release(in.request_id);
                 // Tell the downstream too: it has no entry bridge and no other way to learn this request is
                 // over, and with a resident slot per request (not reallocated per call) its slot would stay
@@ -1226,10 +1415,23 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
             in.layer_begin = 0;
         }
         const int32_t token = in.next_token.empty() ? -1 : in.next_token[0];
+        auto& computed_slot = slot_state[(size_t) slot];
+        auto* snapshot = computed_slot.snapshot ? &*computed_slot.snapshot : nullptr;
+        const bool at_capture = snapshot && !snapshot->captured && snapshot->input_matched &&
+                                in.kind == kBoundaryRows && in.pos0 == snapshot->track.pos0 &&
+                                snapshot->committed == snapshot->track.next_token.size();
+        if (at_capture) {
+            snapshot->captured = true;
+            snapshot->publish = c.prefix_capture(slot, snapshot->track);
+        }
         const auto t0 = std::chrono::steady_clock::now();
         BoundaryFrame out;
-        if (!compute(slot, c.lo > 0 ? &in : nullptr, token, in.pos0, out, err)) return false;
-        auto& computed_slot = slot_state[(size_t) slot];
+        if (!compute(slot, c.lo > 0 ? &in : nullptr, token, in.pos0, out, err)) {
+            abort_failed_head(in.request_id);
+            return false;
+        }
+        if (at_capture) snapshot->sampled = true;
+        if (in.kind == kBoundaryPrompt) note_prefill(computed_slot, in.pos0, &token, 1);
         if (computed_slot.prefix_next_pos >= 0) ++computed_slot.prefix_next_pos;
         if (stats) {
             stats->compute_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();

@@ -334,7 +334,7 @@ bool boundary_deserialize(const uint8_t* bytes, size_t n, BoundaryFrame& f, std:
         err = "boundary: version " + std::to_string(f.version) + " is not " + std::to_string(kBoundaryVersion);
         return false;
     }
-    if (f.kind > (uint16_t) kBoundaryPrefixStart) {
+    if (f.kind > (uint16_t) kBoundaryPrefixAbort) {
         err = "boundary: unknown kind " + std::to_string(f.kind);
         return false;
     }

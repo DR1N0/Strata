@@ -247,7 +247,8 @@ int main() {
     {
         std::string err;
         std::vector<uint8_t> bytes;
-        for (auto kind : {kBoundaryPrefixPrepare, kBoundaryPrefixMiss, kBoundaryPrefixReset, kBoundaryPrefixStart}) {
+        for (auto kind : {kBoundaryPrefixPrepare, kBoundaryPrefixMiss, kBoundaryPrefixReset, kBoundaryPrefixStart,
+                          kBoundaryPrefixTrack, kBoundaryPrefixPublish, kBoundaryPrefixAbort}) {
             BoundaryFrame f;
             f.kind = kind;
             f.request_id = 101;

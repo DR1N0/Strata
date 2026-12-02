@@ -95,10 +95,17 @@ enum BoundaryKind : uint16_t {
     kBoundaryPrefixMiss = 8,    ///< the same proposal, marked unusable by a stage
     kBoundaryPrefixReset = 9,   ///< discard this attempt and reset for a full prompt read
     kBoundaryPrefixStart = 10,  ///< authorize suffix work after successful preparation around the ring
+    kBoundaryPrefixTrack = 11,  ///< identify the exact prompt prefix to capture before the first verifier input
+    kBoundaryPrefixPublish = 12,///< publish the matching candidate after normal completion
+    kBoundaryPrefixAbort = 13,  ///< discard the matching candidate and release its request
 };
 
 inline constexpr bool boundary_is_prefix_control(uint16_t kind) {
-    return kind >= kBoundaryPrefixPrepare && kind <= kBoundaryPrefixStart;
+    return kind >= kBoundaryPrefixPrepare && kind <= kBoundaryPrefixAbort;
+}
+
+inline constexpr bool boundary_is_prefix_lifecycle(uint16_t kind) {
+    return kind >= kBoundaryPrefixTrack && kind <= kBoundaryPrefixAbort;
 }
 
 /// One tensor of a boundary: a name its consumer matches on, a shape, and the floats.
