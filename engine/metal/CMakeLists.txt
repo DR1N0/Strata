@@ -71,6 +71,8 @@ else()
   target_sources(tqp_parity PRIVATE ${STRATA_ROOT}/../terminal/ref/tqp/tqp_ref_c.c)
 endif()
 
+add_test(NAME prompt_handoff COMMAND prompt_handoff_test)
+
 find_package(Python3 COMPONENTS Interpreter QUIET)
 if(Python3_Interpreter_FOUND)
   add_test(NAME prompt_workspace_growth

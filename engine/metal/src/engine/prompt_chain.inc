@@ -266,12 +266,10 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
             else std::memcpy(r, cur.emb.data() + (size_t) t * N, (size_t) N * 4);
             for (int c = 1; c < HC; ++c) std::memcpy(r + (size_t) c * N, r, (size_t) N * 4);
         }
-    } else if (prompt_hand_ != nullptr) {
-        // The chunk's own slice of the prompt's rows; see prompt_chunk. Base + pos0 rows.
-        std::memcpy(b.R.as<float>(), prompt_hand_ + (size_t) pos0 * (size_t) HC * N,
-                    (size_t) nT * HC * N * sizeof(float));
     } else {
-        err = "metal prompt: a non-entry stage has no handoff rows"; return false;
+        const float* rows = prompt_hand_.slice(pos0, nT, (size_t) HC * N);
+        if (!rows) { err = "metal prompt: chunk outside the incoming handoff"; return false; }
+        std::memcpy(b.R.as<float>(), rows, (size_t) nT * HC * N * sizeof(float));
     }
     // PLE belongs to the stage that owns layer 1; every other stage has no PLE rows to compute.
     const bool ple_here = ple_on_ && LB <= 1 && 1 < LE;

@@ -18,6 +18,7 @@
 #include "ref_quant.h"
 #include "arena_budget.h"
 #include "ple_conv_kw.h"
+#include "prompt_handoff.h"
 #include "stream.h"
 #include "stage.h"
 #include "geo.h"
@@ -408,7 +409,7 @@ private:
     bool boundary_ready_ = false, boundary_applied_ = false;
     // Set for the duration of a prompt run: this stage's handoff input, n rows (null on the entry stage). The decode
     // path's one-row `hand_in_` cannot carry a chunk.
-    const float* prompt_hand_ = nullptr;
+    PromptHandoff prompt_hand_;
     int64_t boundary_pos_ = -1;
     strata::core::SessionState* ss_ = nullptr;        // the session whose sequence the live state is (the main one, or a batch slot's)
     strata::core::SessionState* main_ss_ = nullptr;   // the main session: it owns the PLE table (read by every slot)
@@ -576,9 +577,8 @@ public:
     bool prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::string& err);
     int prompt_chunk_rows() const;
     float* prompt_rows_ptr();
-    // The prompt entry points are free functions, so the stage's handoff rows are published through this and not
-    // through friendship: one pointer in, cleared on the way out.
-    void set_prompt_hand(const float* h) { prompt_hand_ = h; }
+    // The prompt entry points scope this compact buffer to one call.
+    void set_prompt_hand(PromptHandoff hand) { prompt_hand_ = hand; }
     // The rows of the last window this object ran (R_), for the fallback prompt path that steps MAXT at a time.
     float* window_rows_ptr() { return R_.as<float>(); }
     void prompt_region(bool hold) { if (stream_ && st_ && st_->ready()) st_->hold_region(hold); }
@@ -3453,14 +3453,10 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
             else ref::dequant(te.type, (const uint8_t*) W_.ptr + te.offset + (size_t) tokens[t] * rb, r, N);
             for (int c = 1; c < HC; ++c) std::memcpy(r + (size_t) c * N, r, (size_t) N * 4);
         }
-    } else if (prompt_hand_ != nullptr) {
-        // THE CHUNK'S OWN SLICE. prompt_hand_ holds the whole prompt's rows from position 0, so chunk at pos0 reads
-        // from pos0 rows in - copying from the base every time would make every chunk start with the first chunk's
-        // tokens, which is wrong for any prompt longer than one chunk.
-        std::memcpy(p.R.as<float>(), prompt_hand_ + (size_t) pos0 * (size_t) HC * N,
-                    (size_t) T * HC * N * sizeof(float));
     } else {
-        err = "metal prompt: a non-entry stage has no handoff rows"; return false;
+        const float* rows = prompt_hand_.slice(pos0, T, (size_t) HC * N);
+        if (!rows) { err = "metal prompt: chunk outside the incoming handoff"; return false; }
+        std::memcpy(p.R.as<float>(), rows, (size_t) T * HC * N * sizeof(float));
     }
     // PLE belongs to the stage that owns layer 1.
     const bool ple_here = ple_on_ && LB <= 1 && 1 < LE;
@@ -4086,17 +4082,16 @@ bool prompt_run_rows(const int64_t* tokens, int64_t n, int64_t pos0,
 bool prompt_run(const int64_t* tokens, int64_t n, int64_t pos0, const float* const* embd_rows,
                 const float* hand_rows,
                 const std::function<bool(const float*, int64_t, int64_t, std::string&)>& on_chunk, std::string& err) {
+    if (g_window == nullptr) { err = "metal prompt: the decode window is not up yet"; return false; }
     struct Rows {
         explicit Rows(const float* const* r) { g_embd_rows = r; }
         ~Rows() { g_embd_rows = nullptr; }
     } rows(embd_rows);
-    // The stage's handoff rows are held here for the duration of the prompt: every chunk function already reads the
-    // window, and threading one more argument through prompt()/pc_chunk()/prompt_chunk() would add three signatures
-    // for one pointer. Cleared on every exit.
+    // The input buffer spans just this call's rows, even when the compute position is nonzero.
     struct Hand {
-        explicit Hand(const float* h) { g_window->set_prompt_hand(h); }
-        ~Hand() { g_window->set_prompt_hand(nullptr); }
-    } hand(hand_rows);
+        explicit Hand(PromptHandoff h) { g_window->set_prompt_hand(h); }
+        ~Hand() { g_window->set_prompt_hand({}); }
+    } hand({hand_rows, pos0, n});
     return prompt_run_rows(tokens, n, pos0, hand_rows, on_chunk, err);
 }
 bool prompt_run_rows(const int64_t* tokens, int64_t n, int64_t pos0,
@@ -4132,6 +4127,12 @@ bool prompt_run_rows(const int64_t* tokens, int64_t n, int64_t pos0,
             g_window->prompt_region(false);
             return ok;
         }
+    }
+    // The decode window uses a different, single-position handoff pointer. It cannot consume this
+    // compact prefill input even when asked to run just one row.
+    if (hand_rows) {
+        err = "metal prompt: downstream prompt handoff requires the GEMM prompt path";
+        return false;
     }
     // A split stage's window() call is T=1 only - this fallback otherwise batches up to MAXT rows, which a
     // short prompt (too small for the GEMM paths above) would still hit.

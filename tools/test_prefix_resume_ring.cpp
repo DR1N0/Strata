@@ -33,7 +33,6 @@ constexpr uint64_t kSession = 82, kModel = 782;
 constexpr int kTimeoutMs = 3000;
 const std::vector<int32_t> kCached{11, 12, 13};
 const std::vector<int32_t> kPrompt{11, 12, 13, 14, 15, 16};
-const int64_t kLast = static_cast<int64_t>(kPrompt.size()) - 1;
 
 // Fail fast even if a worker is still waiting for a frame. Socket I/O is bounded;
 // a missing frame should fail the test, not strand a worker during teardown.
@@ -164,15 +163,18 @@ struct History {
     }
 };
 
-void run_ring(bool tail_hit, bool cancel = false) {
-    const std::string request = cancel ? "cancel-before-ready" : tail_hit ? "warm" : "tail-miss";
+void run_ring(bool tail_hit, bool cancel = false, int64_t suffix_rows = 2, bool prefix_enabled = true) {
+    const int64_t last = kPrefixN + suffix_rows;
+    const std::vector<int32_t> prompt(kPrompt.begin(), kPrompt.begin() + last + 1);
+    const std::string request = !prefix_enabled ? "cold-without-prefix-hooks" : cancel ? "cancel-before-ready" :
+        tail_hit ? "warm-" + std::to_string(suffix_rows) + "-prefill-rows" : "tail-miss";
     std::fprintf(stderr, "[%s]\n", request.c_str());
     const int64_t first = tail_hit ? kPrefixN : 0;
-    const int64_t n_prefill = kLast - first;
-    const std::vector<int32_t> prefill_tokens(kPrompt.begin() + first, kPrompt.end() - 1);
-    const auto sample = std::accumulate(kPrompt.begin(), kPrompt.end(), int32_t{0});
+    const int64_t n_prefill = last - first;
+    const std::vector<int32_t> prefill_tokens(prompt.begin() + first, prompt.end() - 1);
+    const auto sample = std::accumulate(prompt.begin(), prompt.end(), int32_t{0});
     History head_history, tail_history;
-    std::atomic<bool> head_work_allowed{false};
+    std::atomic<bool> head_work_allowed{!prefix_enabled};
     EntryBridge bridge;
     Worker head, tail;
     head.cfg.instance_id = "prefix-ring-head";
@@ -197,10 +199,15 @@ void run_ring(bool tail_hit, bool cancel = false) {
         return tail_history.restore(slot, f, cancelled, tail_hit);
     };
     head.cfg.prefix_lease = tail.cfg.prefix_lease = std::chrono::seconds(10);
+    if (!prefix_enabled) {
+        head.cfg.prefix_candidate = {};
+        head.cfg.prefix_restore = {};
+        tail.cfg.prefix_restore = {};
+    }
 
     head.start(
         [&](int slot, const BoundaryFrame* input, int32_t token, int64_t pos, BoundaryFrame& out, std::string& err) {
-            if (!head_work_allowed.load() || input || pos != kLast) {
+            if (!head_work_allowed.load() || input || pos != last) {
                 err = "head decode before the returning control or at the wrong offset";
                 return false;
             }
@@ -224,18 +231,21 @@ void run_ring(bool tail_hit, bool cancel = false) {
             header.rows = n;
             header.next_token.assign(tokens, tokens + n);
             if (!emit(header)) { err = "emit request header"; return false; }
-            BoundaryFrame chunk;
-            chunk.kind = kBoundaryPrompt;
-            chunk.pos0 = pos;
-            if (!boundary_frame_alloc(chunk, n, {"R"}, {1})) { err = "allocate head prompt R"; return false; }
-            for (int64_t i = 0; i < n; ++i) chunk.storage[i] = static_cast<float>(tokens[i]);
-            if (!emit(chunk)) { err = "emit prompt chunk"; return false; }
+            // Metal split can emit one row per chunk, including during cold prefill.
+            for (int64_t i = 0; i < n; ++i) {
+                BoundaryFrame chunk;
+                chunk.kind = kBoundaryPrompt;
+                chunk.pos0 = pos + i;
+                if (!boundary_frame_alloc(chunk, 1, {"R"}, {1})) { err = "allocate head prompt R"; return false; }
+                chunk.storage[0] = static_cast<float>(tokens[i]);
+                if (!emit(chunk)) { err = "emit prompt chunk"; return false; }
+            }
             return true;
         });
     tail.start(
         [&](int slot, const BoundaryFrame* input, int32_t token, int64_t pos, BoundaryFrame& out, std::string& err) {
             const auto* r = input ? input->find("R") : nullptr;
-            if (pos != kLast || !r || r->rows != 1 || r->elems_per_row != 1 || r->host[0] != token) {
+            if (pos != last || !r || r->rows != 1 || r->elems_per_row != 1 || r->host[0] != token) {
                 err = "tail decode got the wrong offset or R";
                 return false;
             }
@@ -257,91 +267,101 @@ void run_ring(bool tail_hit, bool cancel = false) {
     GenFields gen;
     gen.request_id = request;
     gen.session_id = kSession;
-    gen.tokens = kPrompt;
+    gen.tokens = prompt;
     gen.max_new = 1;
     gen.frontend_instance_id = "ring-test-frontend";
     std::string err;
     require(control_send_gen(head.data, gen, err), "send JSON gen", err);
 
-    const auto prepare = receive(head, kBoundaryPrefixPrepare, "prepare before any work");
-    const auto& proposal = prepare.frame;
-    require(proposal.prefix_origin == head.cfg.instance_id && proposal.model_fingerprint == kModel &&
-            proposal.pos0 == kPrefixN && proposal.rows == kPrefixN && proposal.next_token == kCached &&
-            proposal.n_tensors == 0, "prepare describes the exact cached prefix");
-    forward(prepare, tail);
-    const auto response = receive(tail, tail_hit ? kBoundaryPrefixPrepare : kBoundaryPrefixMiss,
-                                  tail_hit ? "prepare ACK" : "explicit miss");
-    same_attempt(response.frame, proposal);
-    require(response.frame.pos0 == kPrefixN && response.frame.next_token == kCached, "tail responds to exact prefix");
+    uint64_t request_id = 0;
+    if (prefix_enabled) {
+        const auto prepare = receive(head, kBoundaryPrefixPrepare, "prepare before any work");
+        const auto& proposal = prepare.frame;
+        request_id = proposal.request_id;
+        require(proposal.prefix_origin == head.cfg.instance_id && proposal.model_fingerprint == kModel &&
+                proposal.pos0 == kPrefixN && proposal.rows == kPrefixN && proposal.next_token == kCached &&
+                proposal.n_tensors == 0, "prepare describes the exact cached prefix");
+        forward(prepare, tail);
+        const auto response = receive(tail, tail_hit ? kBoundaryPrefixPrepare : kBoundaryPrefixMiss,
+                                      tail_hit ? "prepare ACK" : "explicit miss");
+        same_attempt(response.frame, proposal);
+        require(response.frame.pos0 == kPrefixN && response.frame.next_token == kCached, "tail responds to exact prefix");
 
-    // Hold the response across another request. A data frame that escaped the gate would arrive
-    // ahead of batch_full, and the compute callbacks also reject an early invocation.
-    auto busy_gen = gen;
-    busy_gen.request_id += "-busy-probe";
-    require(control_send_gen(head.data, busy_gen, err), "send busy probe before returning tail response", err);
-    const auto busy = recv_json(head.data, "batch_full while tail response is held");
-    require(busy.value("type", "") == std::string("error") && busy.value("request_id", "") == busy_gen.request_id &&
-            busy.value("code", "") == std::string("batch_full"), "head is active but has not started work");
+        // Hold the response across another request. A data frame that escaped the gate would arrive
+        // ahead of batch_full, and the compute callbacks also reject an early invocation.
+        auto busy_gen = gen;
+        busy_gen.request_id += "-busy-probe";
+        require(control_send_gen(head.data, busy_gen, err), "send busy probe before returning tail response", err);
+        const auto busy = recv_json(head.data, "batch_full while tail response is held");
+        require(busy.value("type", "") == std::string("error") && busy.value("request_id", "") == busy_gen.request_id &&
+                busy.value("code", "") == std::string("batch_full"), "head is active but has not started work");
 
-    if (cancel) {
-        const auto signal = json{{"type", "cancel"}, {"request_id", request}}.dump();
-        require(head.signal.send_frame({signal.begin(), signal.end()}, err), "cancel while preparing", err);
-        const auto ack = recv_json(head.signal, "cancel acknowledgement");
-        require(ack.value("type", "") == std::string("cancel_ack") && ack.value("status", "") == std::string("accepted"),
-                "head has associated the named cancellation with its prepared slot");
-        forward(response, head); // late successful preparation must lose to cancellation
-        const auto reset = receive(head, kBoundaryPrefixReset, "cancel reset (not suffix)");
-        same_attempt(reset.frame, proposal);
-        forward(reset, tail);
-        const auto reset_ack = receive(tail, kBoundaryPrefixReset, "cancel reset ACK");
-        same_attempt(reset_ack.frame, proposal);
-        require(tail_history.resets.load() == 1, "tail cleared before acknowledging the cancel reset");
-        forward(reset_ack, head);
-        const auto cancelled = recv_json(head.data, "cancelled");
-        require(cancelled.value("type", "") == std::string("error") && cancelled.value("request_id", "") == request &&
-                cancelled.value("code", "") == std::string("cancelled"), "cancellation publishes one error after cleanup");
-        head.stop();
-        tail.stop();
-        require(bridge.in_flight() == 0 && head_history.resident.empty() && tail_history.resident.empty(),
-                "cancellation releases the request and both prepared states");
-        std::fprintf(stderr, "  ok: late hit cannot dispatch after a named cancel\n");
-        return;
+        if (cancel) {
+            const auto signal = json{{"type", "cancel"}, {"request_id", request}}.dump();
+            require(head.signal.send_frame({signal.begin(), signal.end()}, err), "cancel while preparing", err);
+            const auto ack = recv_json(head.signal, "cancel acknowledgement");
+            require(ack.value("type", "") == std::string("cancel_ack") && ack.value("status", "") == std::string("accepted"),
+                    "head has associated the named cancellation with its prepared slot");
+            forward(response, head); // late successful preparation must lose to cancellation
+            const auto reset = receive(head, kBoundaryPrefixReset, "cancel reset (not suffix)");
+            same_attempt(reset.frame, proposal);
+            forward(reset, tail);
+            const auto reset_ack = receive(tail, kBoundaryPrefixReset, "cancel reset ACK");
+            same_attempt(reset_ack.frame, proposal);
+            require(tail_history.resets.load() == 1, "tail cleared before acknowledging the cancel reset");
+            forward(reset_ack, head);
+            const auto cancelled = recv_json(head.data, "cancelled");
+            require(cancelled.value("type", "") == std::string("error") && cancelled.value("request_id", "") == request &&
+                    cancelled.value("code", "") == std::string("cancelled"), "cancellation publishes one error after cleanup");
+            head.stop();
+            tail.stop();
+            require(bridge.in_flight() == 0 && head_history.resident.empty() && tail_history.resident.empty(),
+                    "cancellation releases the request and both prepared states");
+            std::fprintf(stderr, "  ok: late hit cannot dispatch after a named cancel\n");
+            return;
+        }
+
+        if (tail_hit) {
+            head_work_allowed.store(true);
+            forward(response, head);
+            const auto start = receive(head, kBoundaryPrefixStart, "start before suffix frames");
+            same_attempt(start.frame, proposal);
+            require(start.frame.pos0 == kPrefixN && start.frame.next_token == kCached, "start authorizes that exact suffix");
+            forward(start, tail);
+        } else {
+            forward(response, head);
+            const auto reset = receive(head, kBoundaryPrefixReset, "reset before cold frames");
+            same_attempt(reset.frame, proposal);
+            forward(reset, tail);
+            const auto reset_ack = receive(tail, kBoundaryPrefixReset, "reset ACK");
+            same_attempt(reset_ack.frame, proposal);
+            require(tail_history.resets.load() == 1, "tail clears its partial restore before echoing reset");
+            head_work_allowed.store(true);
+            forward(reset_ack, head);
+        }
+
     }
 
-    if (tail_hit) {
-        head_work_allowed.store(true);
-        forward(response, head);
-        const auto start = receive(head, kBoundaryPrefixStart, "start before suffix frames");
-        same_attempt(start.frame, proposal);
-        require(start.frame.pos0 == kPrefixN && start.frame.next_token == kCached, "start authorizes that exact suffix");
-        forward(start, tail);
-    } else {
-        forward(response, head);
-        const auto reset = receive(head, kBoundaryPrefixReset, "reset before cold frames");
-        same_attempt(reset.frame, proposal);
-        forward(reset, tail);
-        const auto reset_ack = receive(tail, kBoundaryPrefixReset, "reset ACK");
-        same_attempt(reset_ack.frame, proposal);
-        require(tail_history.resets.load() == 1, "tail clears its partial restore before echoing reset");
-        head_work_allowed.store(true);
-        forward(reset_ack, head);
+    if (n_prefill > 0) {
+        const auto header = receive(head, kBoundaryRequest, "prefill header");
+        if (!prefix_enabled) request_id = header.frame.request_id;
+        require(header.frame.request_id == request_id && header.frame.pos0 == first &&
+                header.frame.rows == n_prefill && header.frame.next_token == prefill_tokens && header.frame.n_tensors == 0,
+                "prefill header carries the right absolute offset and tokens");
+        forward(header, tail);
+        for (int64_t row = 0; row < n_prefill; ++row) {
+            const auto chunk = receive(head, kBoundaryPrompt, "prefill R row");
+            require(chunk.frame.request_id == request_id && chunk.frame.pos0 == first + row &&
+                    chunk.frame.rows == 1 && chunk.frame.find("R"), "prefill row has the right absolute offset");
+            forward(chunk, tail);
+        }
     }
-
-    const auto header = receive(head, kBoundaryRequest, "prefill header");
-    require(header.frame.request_id == proposal.request_id && header.frame.pos0 == first &&
-            header.frame.rows == n_prefill && header.frame.next_token == prefill_tokens && header.frame.n_tensors == 0,
-            "prefill header carries the right absolute offset and tokens");
-    forward(header, tail);
-    const auto chunk = receive(head, kBoundaryPrompt, "prefill R rows");
-    require(chunk.frame.request_id == proposal.request_id && chunk.frame.pos0 == first &&
-            chunk.frame.rows == n_prefill && chunk.frame.find("R"), "prefill chunk starts at the same offset");
-    forward(chunk, tail);
     const auto decode = receive(head, kBoundaryRows, "head's final prompt position");
-    require(decode.frame.request_id == proposal.request_id && decode.frame.pos0 == kLast && decode.frame.find("R"),
+    require(decode.frame.request_id == request_id && decode.frame.pos0 == last && decode.frame.find("R"),
             "head hands the tail its final prompt position");
     forward(decode, tail);
     const auto token = receive(tail, kBoundaryRows, "tail's sampled token");
-    require(token.frame.request_id == proposal.request_id && token.frame.pos0 == kLast && token.frame.n_tensors == 0 &&
+    require(token.frame.request_id == request_id && token.frame.pos0 == last && token.frame.n_tensors == 0 &&
             token.frame.next_token == std::vector<int32_t>{sample}, "tail samples from the full, correct history");
     forward(token, head);
 
@@ -352,12 +372,14 @@ void run_ring(bool tail_hit, bool cancel = false) {
     require(done.value("type", "") == std::string("done") && done.value("request_id", "") == request &&
             done.value("tokens", std::vector<int32_t>{}) == std::vector<int32_t>{sample}, "head reports done");
     const auto end = receive(head, kBoundaryEnd, "terminal boundary frame");
-    require(end.frame.request_id == proposal.request_id, "end closes the same ring request");
+    require(end.frame.request_id == request_id, "end closes the same ring request");
     forward(end, tail);
     head.stop();
     tail.stop();
-    require(head_history.restores == 1 && tail_history.restores == 1, "each stage tries exactly one prefix restore");
-    require(head_history.resident == kPrompt && tail_history.resident == kPrompt, "both stages finish the full history");
+    const int expected_restores = prefix_enabled ? 1 : 0;
+    require(head_history.restores == expected_restores && tail_history.restores == expected_restores,
+            "each stage tries exactly the requested number of prefix restores");
+    require(head_history.resident == prompt && tail_history.resident == prompt, "both stages finish the full history");
     std::fprintf(stderr, "  ok: first offset %lld on both stages, sample %d, done + end\n",
                  static_cast<long long>(first), sample);
 }
@@ -366,6 +388,9 @@ void run_ring(bool tail_hit, bool cancel = false) {
 
 int main() {
     run_ring(true);
+    run_ring(true, false, 1);
+    run_ring(true, false, 0);
     run_ring(false);
+    run_ring(false, false, 2, /*prefix_enabled=*/false);
     run_ring(true, /*cancel=*/true);
 }

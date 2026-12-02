@@ -24297,9 +24297,9 @@ int main(int argc, char** argv) {
                     frame.pos0 = p0 + at;
                     frame.next_token.resize((size_t) rows, -1);
                     for (int64_t r = 0; r < rows; ++r) {
-                        const int64_t next_at = p0 + at + r + 1;
+                        const int64_t next_at = (p0 - pos0) + at + r + 1;
                         frame.next_token[(size_t) r] =
-                            next_at < (int64_t) toks.size() ? (int32_t) toks[(size_t) next_at] : -1;
+                            next_at >= 0 && next_at < (int64_t) toks.size() ? (int32_t) toks[(size_t) next_at] : -1;
                     }
                     if (cudaMemcpy(frame.storage.data(), R_rows + (size_t) at * (size_t) stage_hc_n,
                                    (size_t) rows * (size_t) stage_hc_n * sizeof(float),
@@ -24319,6 +24319,7 @@ int main(int argc, char** argv) {
                 return cancelled != nullptr && cancelled->load(std::memory_order_relaxed);
             };
             const bool ok = pf.run(toks.data(), n, pos0, pe);
+            pf.set_hand_in(nullptr);
             pf.should_stop = nullptr;
             pf.on_chunk = nullptr;
             const auto& ps = pf.stats();

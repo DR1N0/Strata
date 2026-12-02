@@ -919,7 +919,9 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
             if (!resumed && reset && !reset(slot, err)) return false;
             continue;
         }
-        if (prefill && in.kind == kBoundaryPrompt && (in.rows > 1 || prefix_receiver)) {
+        if (prefill && in.kind == kBoundaryPrompt && c.lo > 0) {
+            // A split prompt can arrive one row per chunk (Metal). The request header, not
+            // the chunk size or prefix capability, identifies the active assembly below.
             // Only this (single) thread ever inserts or erases by key, so taking the lock just for the
             // find and releasing it before prefill() - which can run for a while - is correct: nothing
             // else can erase this entry while it is in use below.
