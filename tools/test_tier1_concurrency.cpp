@@ -26,6 +26,7 @@
 // for a real inter-machine hop. Proves ACTUAL temporal overlap - stage A computing request 2's position
 // while request 1's frame is sitting in the (simulated) transit delay elsewhere - with timestamps, not
 // just eventual correctness (which sections A-C already cover).
+#include "prefix_resume_barrier.hpp"
 #include "stage_worker.hpp"
 #include "strata/core/control_wire.hpp"
 #include "strata/core/entry_bridge.hpp"
@@ -805,6 +806,80 @@ void section_f() {
          "F: the still-running request is untouched by the other's cancel");
 }
 
+// ---- Section G: stage-0's one-shot decision on the returning frame --------------------------------
+
+void section_g() {
+    std::fprintf(stderr, "[section G: prefix recovery release gate]\n");
+    using Action = PrefixResumeBarrier::Action;
+    const auto now = PrefixResumeBarrier::Clock::time_point{};
+    const auto deadline = now + std::chrono::seconds(1);
+    BoundaryFrame prepare;
+    prepare.kind = kBoundaryPrefixPrepare;
+    prepare.request_id = 78;
+    prepare.session_id = 42;
+    prepare.model_fingerprint = 8;
+    prepare.layer_begin = 0;
+    prepare.layer_end = 24;
+    prepare.pos0 = prepare.rows = 3;
+    prepare.next_token = {11, 12, 13};
+
+    BoundaryFrame ready = prepare;
+    ready.layer_begin = 24;
+    ready.layer_end = 48;
+    BoundaryFrame miss = ready;
+    miss.kind = kBoundaryPrefixMiss;
+    BoundaryFrame reset = ready;
+    reset.kind = kBoundaryPrefixReset;
+    reset.pos0 = 0;
+    reset.rows = 1;
+    reset.next_token = {-1};
+
+    PrefixResumeBarrier warm(prepare, 24, 48, deadline);
+    check(warm.tick(now) == Action::wait, "G: local preparation alone cannot start suffix work");
+    check(warm.returned(prepare, now) == Action::wait, "G: an echo from the head is not a returning tail");
+    auto wrong = ready;
+    --wrong.request_id;
+    check(warm.returned(wrong, now) == Action::wait, "G: a previous attempt cannot release the gate");
+    wrong = ready;
+    ++wrong.session_id;
+    check(warm.returned(wrong, now) == Action::wait, "G: a different session cannot release the gate");
+    wrong = ready;
+    ++wrong.model_fingerprint;
+    check(warm.returned(wrong, now) == Action::wait, "G: a different model cannot release the gate");
+    wrong = ready;
+    ++wrong.next_token.back();
+    check(warm.returned(wrong, now) == Action::wait, "G: identical position is not identical prefix");
+    wrong = ready;
+    --wrong.pos0;
+    check(warm.returned(wrong, now) == Action::wait, "G: prefix at a different position is not a hit");
+    check(warm.returned(reset, now) == Action::wait, "G: an unsolicited reset cannot start cold work");
+    check(warm.returned(ready, now) == Action::start_suffix, "G: matching tail confirmation releases suffix");
+    check(warm.returned(ready, now) == Action::idle, "G: duplicate ready cannot launch a second run");
+
+    PrefixResumeBarrier cold(prepare, 24, 48, deadline);
+    check(cold.returned(miss, now) == Action::reset_path, "G: a miss requests a reset, not computation");
+    check(cold.tick(now) == Action::wait, "G: cold computation must wait for reset to complete");
+    check(cold.returned(ready, now) == Action::wait, "G: a late prepare cannot bypass reset");
+    check(cold.returned(miss, now) == Action::wait, "G: a duplicate miss cannot launch a second reset");
+    wrong = reset;
+    ++wrong.request_id;
+    check(cold.returned(wrong, now) == Action::wait, "G: another attempt's reset cannot authorize cold work");
+    check(cold.returned(reset, now) == Action::start_cold, "G: verified full reset authorizes cold work");
+    check(cold.returned(reset, now) == Action::idle, "G: duplicate reset cannot run twice");
+
+    PrefixResumeBarrier timed_out(prepare, 24, 48, deadline);
+    check(timed_out.returned(miss, now) == Action::reset_path, "G: enters reset before deadline");
+    check(timed_out.returned(reset, deadline) == Action::fail, "G: reset deadline cannot authorize computation");
+    check(timed_out.tick(deadline) == Action::idle, "G: failure is emitted once");
+    PrefixResumeBarrier cancelled(prepare, 24, 48, deadline);
+    check(cancelled.abort() == Action::fail, "G: cancel fails an unstarted attempt");
+    check(cancelled.returned(ready, now) == Action::idle, "G: ready after cancellation cannot dispatch");
+    check(cancelled.abort() == Action::idle, "G: duplicate cancel is a no-op");
+    --prepare.rows;
+    PrefixResumeBarrier invalid(prepare, 24, 48, deadline);
+    check(invalid.tick(now) == Action::fail, "G: malformed proposal never authorizes an attempt");
+}
+
 }  // namespace
 
 int main() {
@@ -814,6 +889,7 @@ int main() {
     section_d();
     section_e();
     section_f();
+    section_g();
     std::fprintf(stderr, "\n%d checks, %d failed\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;
 }
