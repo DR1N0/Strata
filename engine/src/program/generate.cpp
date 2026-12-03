@@ -24588,6 +24588,14 @@ int main(int argc, char** argv) {
                 if (f.model_fingerprint != wc.prefix_model_fingerprint || f.pos0 <= 0 ||
                     f.pos0 >= ss.max_cells || cancelled.load(std::memory_order_relaxed)) return false;
                 const auto* image = snapshots.exact(key_for(f), f.next_token);
+                if (std::getenv("STRATA_DEBUG_STAGE_WIRE")) {
+                    std::fprintf(stderr, "[prefix-native] instance=%.256s origin=%.256s request_id=%llu "
+                                 "session_id=%llu pos0=%lld lookup=%s resident_bytes=%zu\n", wc.instance_id.c_str(),
+                                 f.prefix_origin.c_str(), (unsigned long long)f.request_id,
+                                 (unsigned long long)f.session_id, (long long)f.pos0, image ? "hit" : "miss",
+                                 snapshots.resident_bytes());
+                    std::fflush(stderr);
+                }
                 if (!image) return false;
                 std::string why;
                 // Restore into solo, never a numbered decode slot. The existing first

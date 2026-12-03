@@ -839,12 +839,15 @@ void section_g() {
     PrefixResumeBarrier warm(prepare, 24, 48, deadline);
     check(warm.tick(now) == Action::wait, "G: local preparation alone cannot start suffix work");
     check(warm.returned(prepare, now) == Action::wait, "G: an echo from the head is not a returning tail");
+    check(std::string(warm.phase_name()) == "preparing" && std::string(warm.last_decision()) == "producer_mismatch",
+          "G: diagnostic identifies an ignored frame without changing the phase");
     auto wrong = ready;
     --wrong.request_id;
     check(warm.returned(wrong, now) == Action::wait, "G: a previous attempt cannot release the gate");
     wrong = ready;
     wrong.prefix_origin = "stage-0-previous-instance";
     check(warm.returned(wrong, now) == Action::wait, "G: same numbered request before restart cannot release the gate");
+    check(std::string(warm.last_decision()) == "origin_mismatch", "G: stale instance diagnostic");
     wrong = ready;
     ++wrong.session_id;
     check(warm.returned(wrong, now) == Action::wait, "G: a different session cannot release the gate");
@@ -863,6 +866,8 @@ void section_g() {
 
     PrefixResumeBarrier cold(prepare, 24, 48, deadline);
     check(cold.returned(miss, now) == Action::reset_path, "G: a miss requests a reset, not computation");
+    check(std::string(cold.phase_name()) == "resetting" && std::string(cold.last_decision()) == "miss_received",
+          "G: missing prefix is separate from a timeout");
     check(cold.tick(now) == Action::wait, "G: cold computation must wait for reset to complete");
     check(cold.returned(ready, now) == Action::wait, "G: a late prepare cannot bypass reset");
     check(cold.returned(miss, now) == Action::wait, "G: a duplicate miss cannot launch a second reset");
@@ -875,6 +880,7 @@ void section_g() {
     PrefixResumeBarrier timed_out(prepare, 24, 48, deadline);
     check(timed_out.returned(miss, now) == Action::reset_path, "G: enters reset before deadline");
     check(timed_out.returned(reset, deadline) == Action::fail, "G: reset deadline cannot authorize computation");
+    check(std::string(timed_out.last_decision()) == "deadline", "G: timeout diagnostic is not invalid proposal");
     check(timed_out.tick(deadline) == Action::idle, "G: failure is emitted once");
     PrefixResumeBarrier cancelled(prepare, 24, 48, deadline);
     check(cancelled.abort() == Action::fail, "G: cancel fails an unstarted attempt");
@@ -883,6 +889,7 @@ void section_g() {
     --prepare.rows;
     PrefixResumeBarrier invalid(prepare, 24, 48, deadline);
     check(invalid.tick(now) == Action::fail, "G: malformed proposal never authorizes an attempt");
+    check(std::string(invalid.last_decision()) == "invalid_proposal", "G: malformed proposal is not deadline expiry");
 }
 
 // ---- Section H: downstream preparation over the real worker socket -------------------------------

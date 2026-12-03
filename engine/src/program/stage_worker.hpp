@@ -420,17 +420,33 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
     } signal_join_guard{&signal_thread};
 
     const bool debug_wire = std::getenv("STRATA_DEBUG_STAGE_WIRE") != nullptr;
+    using TraceClock = std::chrono::steady_clock;
+    auto trace_frame = [&](const char* event, const BoundaryFrame& f, const char* detail = "-",
+                           double elapsed_ms = 0, TraceClock::time_point deadline = TraceClock::time_point::max()) {
+        if (!debug_wire) return;
+        const auto remaining_ms = deadline == TraceClock::time_point::max() ? int64_t(-1) :
+            (int64_t) std::chrono::duration_cast<std::chrono::milliseconds>(deadline - TraceClock::now()).count();
+        std::fprintf(stderr, "[wire-debug lo=%lld hi=%lld] %s instance=%.256s origin=%.256s "
+                     "request_id=%llu session_id=%llu kind=%u pos0=%lld rows=%lld producer=[%lld,%lld) "
+                     "detail=%s elapsed_ms=%.3f remaining_ms=%lld\n",
+                     (long long)c.lo, (long long)c.hi, event, c.instance_id.c_str(), f.prefix_origin.c_str(),
+                     (unsigned long long)f.request_id, (unsigned long long)f.session_id, (unsigned)f.kind,
+                     (long long)f.pos0, (long long)f.rows, (long long)f.layer_begin, (long long)f.layer_end,
+                     detail, elapsed_ms, (long long)remaining_ms);
+        std::fflush(stderr);
+    };
     auto send = [&](const BoundaryFrame& f) {
         std::vector<uint8_t> bytes;
-        if (!boundary_serialize(f, bytes, err)) return false;
-        if (debug_wire) {
-            std::fprintf(stderr, "[wire-debug lo=%lld hi=%lld] SEND kind=%d rows=%lld pos0=%lld request_id=%llu n_tensors=%d\n",
-                         (long long) c.lo, (long long) c.hi, (int) f.kind, (long long) f.rows, (long long) f.pos0,
-                         (unsigned long long) f.request_id, f.n_tensors);
-            std::fflush(stderr);
+        if (!boundary_serialize(f, bytes, err)) {
+            trace_frame("SEND_REJECTED", f, "serialize_failed");
+            return false;
         }
+        trace_frame("SEND_BEGIN", f);
         const auto t0 = std::chrono::steady_clock::now();
-        if (!link.send_frame(bytes, err)) return false;
+        const bool sent = link.send_frame(bytes, err);
+        trace_frame("SEND_END", f, sent ? "socket_write_ok" : "socket_write_failed",
+                    std::chrono::duration<double, std::milli>(TraceClock::now() - t0).count());
+        if (!sent) return false;
         if (stats) {
             stats->net_send_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             stats->net_out_bytes += (int64_t) bytes.size();
@@ -635,7 +651,12 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
         if (retired_prefixes.size() > kCancelledTombstones) retired_prefixes.pop_front();
     };
     auto reset_prefix = [&]() -> bool {
-        if (!reset(prepared->slot, err)) return false;
+        trace_frame("TAIL_RESET_BEGIN", prepared->proposal, "reset_backend", 0, prepared->expires);
+        const auto t0 = TraceClock::now();
+        const bool cleared = reset(prepared->slot, err);
+        trace_frame("TAIL_RESET_END", prepared->proposal, cleared ? "reset_ok" : "reset_failed",
+                    std::chrono::duration<double, std::milli>(TraceClock::now() - t0).count(), prepared->expires);
+        if (!cleared) return false;
         const auto rid = prepared->proposal.request_id;
         retire_prefix();
         {
@@ -705,11 +726,17 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
         PrefixResumeBarrier barrier;
         bool reset_sent = false;
         bool cancelled = false;
+        PrefixClock::time_point deadline;
     };
     std::optional<HeadPrefix> head;
     auto prepare_reset = [&]() -> bool {
         if (head->reset_sent) return true;
-        if (!reset(head->slot, err)) return false;
+        trace_frame("HEAD_RESET_BEGIN", head->proposal, "reset_backend", 0, head->deadline);
+        const auto t0 = TraceClock::now();
+        const bool cleared = reset(head->slot, err);
+        trace_frame("HEAD_RESET_END", head->proposal, cleared ? "reset_ok" : "reset_failed",
+                    std::chrono::duration<double, std::milli>(TraceClock::now() - t0).count(), head->deadline);
+        if (!cleared) return false;
         BoundaryFrame message = head->proposal;
         message.kind = kBoundaryPrefixReset;
         message.pos0 = 0;
@@ -732,8 +759,12 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
     };
     auto poll_prefix_head = [&]() -> bool {
         if (!head) return true;
+        const char* phase = head->barrier.phase_name();
         if (head->barrier.tick(PrefixClock::now()) == PrefixAction::fail) {
-            if (!fail_prefix_head("prefix_unavailable", "prefix preparation or reset did not complete")) return false;
+            trace_frame("HEAD_TIMEOUT", head->proposal, phase, 0, head->deadline);
+            const std::string reason = std::string("prefix preparation or reset did not complete (phase=") +
+                                       phase + ", reason=" + head->barrier.last_decision() + ")";
+            if (!fail_prefix_head("prefix_unavailable", reason.c_str())) return false;
             // Do not admit another request on a path that has not confirmed cleanup.
             err = "worker: timed out waiting for prefix cleanup";
             return false;
@@ -802,7 +833,7 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
             return true;
         }
         if (prefix_head) {
-            if (!head) return true; // delayed control after a terminal decision
+            if (!head) { trace_frame("HEAD_IGNORED", frame, "no_pending_attempt"); return true; }
             if (!poll_prefix_head()) return false;
             const auto& original = head->proposal;
             if (head->cancelled) {
@@ -812,7 +843,10 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
                     return fail_prefix_head("cancelled", "request cancelled");
                 return true;
             }
-            switch (head->barrier.returned(frame, PrefixClock::now())) {
+            const auto phase = head->barrier.phase_name();
+            const auto action = head->barrier.returned(frame, PrefixClock::now());
+            trace_frame("HEAD_RESPONSE", frame, head->barrier.last_decision(), 0, head->deadline);
+            switch (action) {
             case PrefixAction::reset_path:
                 return prepare_reset();
             case PrefixAction::start_cold:
@@ -831,33 +865,43 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
                 head.reset();
                 return true;
             }
-            case PrefixAction::fail:
-                if (!fail_prefix_head("prefix_unavailable", "prefix confirmation arrived too late")) return false;
+            case PrefixAction::fail: {
+                const std::string reason = std::string("prefix confirmation failed (phase=") + phase +
+                                           ", reason=" + head->barrier.last_decision() + ")";
+                if (!fail_prefix_head("prefix_unavailable", reason.c_str())) return false;
                 err = "worker: timed out waiting for prefix confirmation";
                 return false;
+            }
             default:
                 return true;
             }
         }
         if (!prefix_receiver || frame.layer_begin != 0 || frame.layer_end != c.lo) {
+            trace_frame("TAIL_IGNORED", frame, "unsupported_or_producer_mismatch");
             drop_frame("unexpected prefix control frame");
             return true;
         }
         if (frame.kind == kBoundaryPrefixReset || frame.kind == kBoundaryPrefixStart) {
-            if (!prepared) return true;
+            if (!prepared) { trace_frame("TAIL_IGNORED", frame, "no_prepared_attempt"); return true; }
             const auto& proposal = prepared->proposal;
             if (frame.prefix_origin != proposal.prefix_origin || frame.request_id != proposal.request_id ||
-                frame.session_id != proposal.session_id || frame.model_fingerprint != proposal.model_fingerprint)
+                frame.session_id != proposal.session_id || frame.model_fingerprint != proposal.model_fingerprint) {
+                trace_frame("TAIL_IGNORED", frame, "attempt_identity_mismatch", 0, prepared->expires);
                 return true;
+            }
             if (frame.kind == kBoundaryPrefixStart) {
                 if (!prepared->restored || frame.pos0 != proposal.pos0 || frame.next_token != proposal.next_token ||
-                    std::chrono::steady_clock::now() >= prepared->expires) return true;
+                    std::chrono::steady_clock::now() >= prepared->expires) {
+                    trace_frame("TAIL_IGNORED", frame, "start_not_restored_or_expired", 0, prepared->expires);
+                    return true;
+                }
                 auto& slot = slot_state[(size_t) prepared->slot];
                 slot.prefix_next_pos = proposal.pos0;
                 slot.prefix_session = proposal.session_id;
                 if (c.prefix_capture) slot.restored_prefix = proposal;
                 // The calculation slot is now owned by the original request, not the lease.
                 // Preserve the reservation flag until release: exact named cancel is not wired for this path.
+                trace_frame("TAIL_START", frame, "accepted", 0, prepared->expires);
                 retire_prefix();
                 prepared.reset();
                 return true;
@@ -868,7 +912,10 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
             if (frame.kind != kBoundaryPrefixPrepare || prepared ||
                 std::any_of(retired_prefixes.begin(), retired_prefixes.end(), [&](const PrefixAttempt& attempt) {
                     return attempt.origin == frame.prefix_origin && attempt.request == frame.request_id;
-                })) return true;
+                })) {
+                trace_frame("TAIL_IGNORED", frame, prepared ? "attempt_already_prepared" : "unsupported_or_retired_attempt");
+                return true;
+            }
             int slot = -1;
             {
                 std::lock_guard<std::mutex> lock(state_mu);
@@ -882,15 +929,22 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
                 }
             }
             if (slot < 0) {
+                trace_frame("TAIL_IGNORED", frame, "stage_not_idle");
                 drop_frame("prefix proposal requires an idle stage");
                 return true;
             }
             const auto expires = std::chrono::steady_clock::now() + c.prefix_lease;
             prepared.emplace(PreparedPrefix{frame, slot, expires});
             const auto& cancelled = slot_state[(size_t) slot].cancelled;
+            trace_frame("TAIL_RESTORE_BEGIN", frame, "restore_backend", 0, expires);
+            const auto t0 = TraceClock::now();
             const bool restored = c.prefix_restore(slot, frame, cancelled);
-            if (cancelled.load(std::memory_order_relaxed) || std::chrono::steady_clock::now() >= expires)
+            trace_frame("TAIL_RESTORE_END", frame, restored ? "restored" : "miss_or_restore_failed",
+                        std::chrono::duration<double, std::milli>(TraceClock::now() - t0).count(), expires);
+            if (cancelled.load(std::memory_order_relaxed) || std::chrono::steady_clock::now() >= expires) {
+                trace_frame("TAIL_ABANDON", frame, "restore_cancelled_or_lease_expired", 0, expires);
                 return reset_prefix();
+            }
             prepared->restored = restored;
             if (!restored) frame.kind = kBoundaryPrefixMiss;
         }
@@ -902,7 +956,10 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
     for (;;) {
         if (!poll_prefix_head()) return false;
         if (prepared && (slot_state[(size_t) prepared->slot].cancelled.load(std::memory_order_relaxed) ||
-                         std::chrono::steady_clock::now() >= prepared->expires) && !reset_prefix()) return false;
+                         std::chrono::steady_clock::now() >= prepared->expires)) {
+            trace_frame("TAIL_ABANDON", prepared->proposal, "cancelled_or_lease_expired", 0, prepared->expires);
+            if (!reset_prefix()) return false;
+        }
         BoundaryFrame in;
         bool have_in = false;
 
@@ -917,6 +974,7 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
                         drop_frame(err.c_str());
                         continue;
                     }
+                    trace_frame("RECV", in, "decoded");
                     if (boundary_is_prefix_control(in.kind)) {
                         if (!handle_prefix_control(in)) return false;
                         continue;
@@ -971,6 +1029,13 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
                             if (!control_send_error(link, gf.request_id, "batch_full", "no free slot for a new request",
                                                     err)) return false;
                         } else {
+                            if (debug_wire) {
+                                std::fprintf(stderr, "[wire-debug lo=%lld hi=%lld] GEN instance=%.256s "
+                                             "request=%.256s wire_request=%llu session=%llu prompt_tokens=%zu\n",
+                                             (long long)c.lo, (long long)c.hi, c.instance_id.c_str(), gf.request_id.c_str(),
+                                             (unsigned long long)wire_id, (unsigned long long)gf.session_id, gf.tokens.size());
+                                std::fflush(stderr);
+                            }
                             const int64_t resume_at = prefix_head && !gf.frontend_instance_id.empty() ?
                                                       c.prefix_candidate(gf) : 0;
                             if (resume_at > 0 && resume_at < (int64_t) gf.tokens.size() &&
@@ -993,9 +1058,14 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
                                 if (slot < 0) { err = "worker: no slot for prefix preparation"; return false; }
                                 const auto deadline = PrefixClock::now() + c.prefix_lease;
                                 const auto& cancelled = slot_state[(size_t) slot].cancelled;
-                                if (c.prefix_restore(slot, proposal, cancelled)) {
+                                trace_frame("HEAD_RESTORE_BEGIN", proposal, "restore_backend", 0, deadline);
+                                const auto t0 = TraceClock::now();
+                                const bool restored = c.prefix_restore(slot, proposal, cancelled);
+                                trace_frame("HEAD_RESTORE_END", proposal, restored ? "restored" : "miss_or_restore_failed",
+                                            std::chrono::duration<double, std::milli>(TraceClock::now() - t0).count(), deadline);
+                                if (restored) {
                                     head.emplace(HeadPrefix{std::move(gf), proposal, slot,
-                                                 PrefixResumeBarrier(proposal, c.hi, c.prefix_tail_hi, deadline)});
+                                                 PrefixResumeBarrier(proposal, c.hi, c.prefix_tail_hi, deadline), false, false, deadline});
                                     if (!send(proposal)) return false;
                                 } else {
                                     if (!reset(slot, err)) return false;

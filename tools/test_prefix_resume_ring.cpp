@@ -545,6 +545,94 @@ void run_ring(const std::string& name, Resume resume, int64_t last, bool armed =
     std::fprintf(stderr, "  ok\n");
 }
 
+// The lease currently includes head-local restore and the subsequent reset exchange. These
+// probes deliberately block a chosen operation past the same deadline without dropping bytes.
+// They reproduce timeout mechanisms, not the cause of the real post-restart LAN failure.
+enum class SlowOperation { head_restore, response_return, head_reset };
+
+void run_deadline_probe(SlowOperation slow) {
+    const char* label = slow == SlowOperation::head_restore ? "deadline-in-local-restore" :
+                        slow == SlowOperation::response_return ? "deadline-in-returning-miss" : "deadline-in-head-reset";
+    std::fprintf(stderr, "[%s]\n", label);
+    std::mutex timer_mu;
+    std::condition_variable timer_cv;
+    auto delay = [&] {
+        std::unique_lock<std::mutex> lock(timer_mu);
+        const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(180);
+        timer_cv.wait_until(lock, until, [] { return false; });
+    };
+    std::atomic<int> computes{0}, head_resets{0}, tail_restores{0};
+    EntryBridge bridge;
+    Worker head, tail;
+    head.cfg.instance_id = "deadline-head";
+    head.cfg.lo = 0; head.cfg.hi = kSplit;
+    head.cfg.entry_bridge = &bridge;
+    head.cfg.prefix_tail_hi = kTailEnd;
+    head.cfg.prefix_model_fingerprint = kModel;
+    head.cfg.prefix_lease = std::chrono::milliseconds(80);
+    head.cfg.prefix_candidate = [](const GenFields&) { return kPrefixN; };
+    head.cfg.prefix_restore = [&](int, const BoundaryFrame&, const std::atomic<bool>&) {
+        if (slow == SlowOperation::head_restore) delay();
+        return true;
+    };
+    tail.cfg.instance_id = "deadline-tail";
+    tail.cfg.lo = kSplit; tail.cfg.hi = kTailEnd;
+    tail.cfg.prefix_lease = std::chrono::seconds(2);
+    tail.cfg.prefix_restore = [&](int, const BoundaryFrame&, const std::atomic<bool>&) {
+        ++tail_restores;
+        return false; // a restarted tail has no snapshot
+    };
+    StageWorkerCompute compute = [&](int, const BoundaryFrame*, int32_t, int64_t, BoundaryFrame&, std::string&) {
+        ++computes;
+        return true;
+    };
+    StageWorkerPrefill prefill = [&](int, const int32_t*, int64_t, int64_t, const float*, int64_t,
+                                    const std::atomic<bool>*, const StageWorkerEmit&, std::string&) {
+        ++computes;
+        return true;
+    };
+    head.start(compute, [&](int, std::string&) {
+        ++head_resets;
+        if (slow == SlowOperation::head_reset) delay();
+        return true;
+    }, prefill);
+    tail.start(compute, [](int, std::string&) { return true; }, prefill);
+    GenFields gen;
+    gen.request_id = label;
+    gen.session_id = kSession;
+    gen.frontend_instance_id = "deadline-frontend";
+    gen.tokens = kPrompt;
+    gen.max_new = 1;
+    std::string err;
+    require(control_send_gen(head.data, gen, err), "send deadline probe", err);
+    const auto prepare = receive(head, kBoundaryPrefixPrepare, "prefix proposal");
+    if (slow != SlowOperation::head_restore) {
+        forward(prepare, tail);
+        const auto miss = receive(tail, kBoundaryPrefixMiss, "tail's explicit miss");
+        same_attempt(miss.frame, prepare.frame);
+        if (slow == SlowOperation::response_return) delay();
+        forward(miss, head);
+        if (slow == SlowOperation::head_reset) {
+            const auto reset = receive(head, kBoundaryPrefixReset, "reset sent after slow local reset");
+            same_attempt(reset.frame, prepare.frame);
+        }
+    }
+    const auto error = recv_json(head.data, "prefix_unavailable terminal");
+    const auto message = error.value("message", std::string{});
+    require(error.value("type", "") == "error" && error.value("request_id", "") == label &&
+            error.value("code", "") == "prefix_unavailable", "exact timeout terminal");
+    require(message.find(slow == SlowOperation::head_reset ? "phase=resetting" : "phase=preparing") != std::string::npos &&
+            message.find("reason=deadline") != std::string::npos, "timeout identifies the actual phase and reason");
+    head.thread.join();
+    require(!head.ok && head.err == "worker: timed out waiting for prefix cleanup" && bridge.in_flight() == 0,
+            "timeout fails the worker and releases the request once");
+    tail.stop();
+    require(computes.load() == 0 && head_resets.load() == (slow == SlowOperation::head_reset ? 1 : 0) &&
+            tail_restores.load() == (slow == SlowOperation::head_restore ? 0 : 1),
+            "budget exhaustion never authorized prefix or cold computation");
+    std::fprintf(stderr, "  ok: %s (no data dropped, no model work)\n", message.c_str());
+}
+
 } // namespace
 
 int main() {
@@ -559,4 +647,7 @@ int main() {
     run_ring("tail-end-without-publish", Resume::cold, kPrefixN + 2, true, Finish::end_without_tail_publish);
     run_ring("cancel-before-ready", Resume::warm, kPrefixN + 2, true, Finish::cancel_prepare);
     run_ring("cancel-after-capture", Resume::warm, kPrefixN + 1, true, Finish::cancel_capture);
+    run_deadline_probe(SlowOperation::head_restore);
+    run_deadline_probe(SlowOperation::response_return);
+    run_deadline_probe(SlowOperation::head_reset);
 }
