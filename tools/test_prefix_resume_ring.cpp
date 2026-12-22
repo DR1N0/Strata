@@ -2,7 +2,7 @@
 // CPU-only split prefix resume and capture: two real stage_worker_run loops, fake slot
 // histories and cache candidates, and a loopback relay that checks and forwards the frames.
 // Build and run from the Strata repository root (POSIX):
-//   clang++ -std=c++20 -O1 -I engine/include -I engine/third_party/strata-llama/vendor -I engine/src/program \
+//   clang++ -std=c++20 -O1 -I engine/include -I engine/third_party -I engine/src/program \
 //     -pthread tools/test_prefix_resume_ring.cpp engine/src/core/boundary_wire.cpp \
 //     engine/src/core/boundary_socket.cpp engine/src/core/control_wire.cpp engine/src/core/entry_bridge.cpp \
 //     -o /tmp/test_prefix_resume_ring

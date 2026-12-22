@@ -250,7 +250,7 @@ target_include_directories(strata_metal_host PUBLIC ${STRATA_ROOT}/include ${S}/
                            ${_strata_ggml_root}/ggml/include ${_strata_ggml_root}/ggml/src ${_strata_ggml_root}/ggml/src/ggml-cpu)
 # control_wire.cpp only (Tectonic's JSON handshake/signal messages): a header-only vendor include, see
 # the matching comment in cmake/strata_gpu_engine.cmake.
-target_include_directories(strata_metal_host PRIVATE ${STRATA_ROOT}/third_party/strata-llama/vendor)
+target_include_directories(strata_metal_host PRIVATE ${STRATA_ROOT}/third_party)
 # `strata --version`: the release script passes the engine version (tools/packaging/mac/build_engine.sh: -DSTRATA_METAL_VERSION=<version>-metal), as the
 # other backends take theirs from the build; a plain cmake build keeps the default below.
 set(STRATA_METAL_VERSION "0.1.89-metal" CACHE STRING "the version `strata --version` prints (the release script passes <engine version>-metal)")

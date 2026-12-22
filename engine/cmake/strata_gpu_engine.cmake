@@ -362,10 +362,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     src/core/cpu_moe_pool.cpp)
   target_include_directories(strata_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   # control_wire.cpp only (Tectonic's JSON handshake/signal messages, src/core/control_wire.cpp): a
-  # header-only vendor include, not a linked target, so a possibly-unwired third_party/strata-llama
-  # subdirectory tree is not a prerequisite for it. PRIVATE: nlohmann/json.hpp is not in any installed
-  # header of this library, only in the .cpp.
-  target_include_directories(strata_engine PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/strata-llama/vendor)
+  # header-only vendor include. PRIVATE: nlohmann/json.hpp is not in any installed header of this
+  # library, only in the .cpp.
+  target_include_directories(strata_engine PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
   target_link_libraries(strata_engine PUBLIC strata_core strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
   if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
     add_executable(host_graph_launch_test tests/core/host_graph_launch_test.cu)

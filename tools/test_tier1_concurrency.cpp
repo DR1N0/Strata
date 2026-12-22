@@ -8,7 +8,7 @@
 // of the socket-level protocol and not just a function call.
 //
 // Build (POSIX, from the repository root):
-//   clang++ -std=c++20 -O1 -I engine/include -I engine/third_party/strata-llama/vendor -I engine/src/program \
+//   clang++ -std=c++20 -O1 -I engine/include -I engine/third_party -I engine/src/program \
 //       -pthread tools/test_tier1_concurrency.cpp engine/src/core/boundary_wire.cpp \
 //       engine/src/core/boundary_socket.cpp engine/src/core/control_wire.cpp engine/src/core/entry_bridge.cpp \
 //       -o /tmp/test_tier1

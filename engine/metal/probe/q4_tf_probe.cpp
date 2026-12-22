@@ -36,6 +36,7 @@ bool window_commit(void* w, int n_keep, std::string& err);
 bool window_copy_logits(void* w, int t, float* host);
 void window_reset(const strata::core::SessionState* ss);
 bool prompt_run(const int64_t* tokens, int64_t n, int64_t pos0, const float* const* embd_rows,
+                const float* hand_rows,
                 const std::function<bool(const float*, int64_t, int64_t, std::string&)>& on_chunk, std::string& err);
 }  // namespace strata::metal_engine
 
@@ -152,7 +153,7 @@ int main(int argc, char** argv) {
                 for (int t = 0; t < T; ++t) win[t] = (int32_t) ids[(size_t) (r0 + t)];
                 if (!strata::metal_engine::window_run(w, T, win, r0, false, out, err) || !strata::metal_engine::window_commit(w, T, err)) { std::printf("%s: prefill window at %lld failed: %s\n", j.id.c_str(), (long long) r0, err.c_str()); return 6; }
             }
-        } else if (j.off > 0 && !strata::metal_engine::prompt_run(ids.data(), j.off, 0, nullptr, nullptr, err)) { std::printf("%s: prompt failed: %s\n", j.id.c_str(), err.c_str()); return 6; }
+        } else if (j.off > 0 && !strata::metal_engine::prompt_run(ids.data(), j.off, 0, nullptr, nullptr, nullptr, err)) { std::printf("%s: prompt failed: %s\n", j.id.c_str(), err.c_str()); return 6; }
         const double t_pre = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
         std::vector<int32_t> oid((size_t) j.rows * K);
         std::vector<float> olg((size_t) j.rows * K), lse((size_t) j.rows);

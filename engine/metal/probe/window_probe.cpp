@@ -34,6 +34,7 @@ bool window_commit(void* w, int n_keep, std::string& err);
 bool window_copy_logits(void* w, int t, float* host);
 void window_reset(const strata::core::SessionState* ss);
 bool prompt_run(const int64_t* tokens, int64_t n, int64_t pos0, const float* const* embd_rows,
+                const float* hand_rows,
                 const std::function<bool(const float*, int64_t, int64_t, std::string&)>& on_chunk, std::string& err);
 }  // namespace strata::metal_engine
 
@@ -106,7 +107,7 @@ int main(int argc, char** argv) {
             strata::metal_engine::window_reset(&ss);
             ss.ple_prev[0] = ss.ple_prev[1] = -1;
             const int64_t npre = (int64_t) ids.size() - 1;
-            if (!strata::metal_engine::prompt_run(ids.data(), npre, 0, nullptr, nullptr, err)) { std::printf("request %d: prompt failed: %s\n", nreq, err.c_str()); return 6; }
+            if (!strata::metal_engine::prompt_run(ids.data(), npre, 0, nullptr, nullptr, nullptr, err)) { std::printf("request %d: prompt failed: %s\n", nreq, err.c_str()); return 6; }
             int32_t last = (int32_t) ids.back(), o = 0;
             if (!strata::metal_engine::window_run(w, 1, &last, npre, true, &o, err)) { std::printf("request %d: window failed: %s\n", nreq, err.c_str()); return 7; }
             if (!strata::metal_engine::window_copy_logits(w, 0, lg.data())) { std::printf("request %d: no logits\n", nreq); return 8; }
