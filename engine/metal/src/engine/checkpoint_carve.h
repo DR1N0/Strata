@@ -24,8 +24,11 @@ struct CheckpointCarve {
     CheckpointRange gdn, qsa;
     size_t state_bytes, history_bytes, tail_bytes, window_tail_bytes, dead_bytes, ple_bytes;
 
+    // `tail_off_bytes`: the active block's byte offset inside the (now 32-row) indexer tail ring - rows
+    // 0..2 are only the right slice while the ring is <= 4 rows; a wider ring (speculative drafting)
+    // rotates, so the caller passes the live offset (e.g. `(c.ids.size() & 28u) * 4 * G_ID`).
     template<class Fold>
-    bool save(core::ConversationCheckpoint& c, Fold fold, size_t& scrubbed, std::string& err) const {
+    bool save(core::ConversationCheckpoint& c, Fold fold, size_t tail_off_bytes, size_t& scrubbed, std::string& err) const {
         if (!valid(err)) return false;
         fold(); // Complete the pending commit before copying the selected state.
         const size_t stride = state_bytes + history_bytes;
@@ -45,14 +48,14 @@ struct CheckpointCarve {
         c.dead.resize((size_t) qsa.count * dead_bytes);
         for (size_t j = 0; j < (size_t) qsa.count; ++j) {
             const size_t i = (size_t) qsa.first + j;
-            std::memcpy(c.tails.data() + j * tail_bytes, tail[i].ptr, tail_bytes);
+            std::memcpy(c.tails.data() + j * tail_bytes, (const uint8_t*) tail[i].ptr + tail_off_bytes, tail_bytes);
             std::memcpy(c.dead.data() + j * dead_bytes, dead[i].ptr, dead_bytes);
         }
         c.block_pos.assign((size_t) qsa.count * sizeof(int32_t), 0);
         return true;
     }
 
-    bool restore(const core::ConversationCheckpoint& c, size_t& scrubbed, size_t& affected,
+    bool restore(const core::ConversationCheckpoint& c, size_t tail_off_bytes, size_t& scrubbed, size_t& affected,
                  std::string& err) const {
         if (!valid(err)) return false;
         const size_t stride = state_bytes + history_bytes;
@@ -76,11 +79,11 @@ struct CheckpointCarve {
         }
         if (ple_bytes) std::memcpy(ple.ptr, c.ple.data(), ple_bytes);
         const size_t copy_tail = legacy_tail ? window_tail_bytes : tail_bytes;
+        const size_t off = legacy_tail ? 0 : tail_off_bytes;   // a legacy image predates the ring rotation: it is the whole buffer, at offset 0
         for (size_t j = 0; j < nq; ++j) {
             const size_t i = (size_t) qsa.first + j;
-            std::memcpy(tail[i].ptr, c.tails.data() + j * copy_tail, copy_tail);
-            if (copy_tail < window_tail_bytes)
-                std::memset(static_cast<uint8_t*>(tail[i].ptr) + copy_tail, 0, window_tail_bytes - copy_tail);
+            std::memset(tail[i].ptr, 0, window_tail_bytes);
+            std::memcpy((uint8_t*) tail[i].ptr + off, c.tails.data() + j * copy_tail, copy_tail);
             std::memcpy(dead[i].ptr, c.dead.data() + j * dead_bytes, dead_bytes);
         }
         return true;

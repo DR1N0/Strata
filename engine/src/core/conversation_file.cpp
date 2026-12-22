@@ -682,7 +682,7 @@ void put_checkpoint(Out& o, const ConversationCheckpoint& c) {
     o.vec(c.ids);
     o.u64(c.imgs.size());
     for (const auto& k : c.imgs) { o.i64(k.start); o.u64(k.hash); }
-    o.vec(c.gdn); o.vec(c.ple); o.vec(c.tails); o.vec(c.dead); o.vec(c.block_pos);
+    o.vec(ckpt_gdn(c)); o.vec(ckpt_ple(c)); o.vec(ckpt_tails(c)); o.vec(ckpt_dead(c)); o.vec(ckpt_block_pos(c));
     o.u64(c.used);
 }
 
@@ -692,12 +692,18 @@ void put_payload(Out& o, const SavedConversation& s, const std::vector<SessionKv
     put_checkpoint(o, s.live);
     o.u64(s.checkpoints.size());
     for (const auto& c : s.checkpoints) put_checkpoint(o, c);
+#ifdef STRATA_WITH_LOOP
+    constexpr uint64_t kLoopKeyMagic = 0x4c4f4f504b455931ull;   // "LOOPKEY1"
+#endif
     if (sources) {
         o.u64(sources->size());
         for (const auto& k : *sources) {
             put_kv_header(o, k.format, k.cells, k.heads, k.head_dim, k.page_size, k.pooled_rows, k.idx_dim);
             for (size_t part = 0; part < 5; ++part) o.source(k, part);
         }
+#ifdef STRATA_WITH_LOOP
+        if (s.loop_key != 0) { o.u64(kLoopKeyMagic); o.u64(s.loop_key); }
+#endif
         return;
     }
     o.u64(s.kv.size());
@@ -705,6 +711,9 @@ void put_payload(Out& o, const SavedConversation& s, const std::vector<SessionKv
         put_kv_header(o, k.format, k.cells, k.heads, k.head_dim, k.page_size, k.pooled_rows, k.idx_dim);
         o.buffer(k.k); o.buffer(k.v); o.buffer(k.k_scale); o.buffer(k.v_scale); o.buffer(k.pooled);
     }
+#ifdef STRATA_WITH_LOOP
+    if (s.loop_key != 0) { o.u64(kLoopKeyMagic); o.u64(s.loop_key); }
+#endif
 }
 
 // ---- parsing: every count is checked against the bytes left and the caller's limits before anything is allocated
@@ -758,6 +767,7 @@ bool get_checkpoint(In& in, ConversationCheckpoint& c) {
     c.imgs.resize((size_t) n);
     for (auto& k : c.imgs) if (!in.i64(k.start) || !in.u64(k.hash)) return false;
     const auto& m = in.limits.max_state_bytes;   // byte arrays: element and byte counts are the same
+    c.shared_payload.reset();
     return in.vec(c.gdn, m[0]) && in.vec(c.ple, m[1]) && in.vec(c.tails, m[2]) && in.vec(c.dead, m[3]) &&
            in.vec(c.block_pos, m[4]) && in.u64(c.used);
 }
@@ -792,6 +802,15 @@ bool get_payload(In& in, SavedConversation& s) {
         if (!in.buffer(k.k, 0) || !in.buffer(k.v, 1) || !in.buffer(k.k_scale, 2) || !in.buffer(k.v_scale, 3) ||
             !in.buffer(k.pooled, 4)) return false;
     }
+#ifdef STRATA_WITH_LOOP
+    s.loop_key = 0;
+    if (in.left == 16) {
+        uint64_t magic = 0, lk = 0;
+        if (!in.u64(magic) || !in.u64(lk)) return false;
+        if (magic != 0x4c4f4f504b455931ull) return in.fail("invalid trailing payload bytes");
+        s.loop_key = lk;
+    }
+#endif
     return true;
 }
 

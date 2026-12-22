@@ -43,6 +43,7 @@ class Ctx:
     move_data: bool = False
     retune: bool = False
     restart: bool = False
+    guided_extra: dict[str, str] = field(default_factory=dict)
     pending_save: str | None = None          # the preset name "Save as a preset and launch" saves once nothing blocks the launch
     notes: list[str] = field(default_factory=list)
     start_own_files: bool = False
@@ -260,6 +261,9 @@ class Ctx:
         s = self.settings
         out = [n.line() for n in S.check_access(s)]
         out += [n.line() for n in S.check_parallel(s, vram_gb=self.computer.main_vram_gb or None, ram_gb=self.computer.ram_gb, vendor=self.computer.engine_vendor)]
+        out += [n.line() for n in S.check_nemochonk(s, vram_gb=self.computer.main_vram_gb or None, ram_gb=self.computer.ram_gb, vendor=self.computer.engine_vendor, cards=self.computer.gpus)]
+        out += [n.line() for n in S.check_ling32(s, vram_gb=self.computer.main_vram_gb or None, ram_gb=self.computer.ram_gb, vendor=self.computer.engine_vendor, cards=self.computer.gpus)]
+        out += [n.line() for n in S.check_qwen4(s, vram_gb=self.computer.main_vram_gb or None, ram_gb=self.computer.ram_gb, vendor=self.computer.engine_vendor, cards=self.computer.usable_gpus)]
         out += [n.line() for n in S.check_context(s)]
         r = pick_row(self.rows, s)
         if r is not None and r.verdict == "disk":
@@ -292,9 +296,12 @@ class Ctx:
             return None
 
     def engine_exe(self) -> str | None:
+        """The installed engine's program, from the report the Catalog keeps: the packages are walked once, not once per screen."""
         try:
-            from strata_control import engine_component as ec
-            rep = ec.status()
+            rep = self.catalog.engine_report() if hasattr(self.catalog, "engine_report") else None
+            if rep is None:                                      # a stand-in catalog in a test: ask the Control directly
+                from strata_control import engine_component as ec
+                rep = ec.status()
             return (rep.get("engine") or {}).get("exe") if rep.get("usable") else None
         except Exception:                                    # noqa: BLE001
             return None
@@ -305,7 +312,7 @@ class Ctx:
         from strata_cli.launch import modelstate
         s = self.settings
         return modelstate.assess(self.catalog, s.family, s.model, vision=s.vision, model_path=s.model_path,
-                                 data_dir=data_dir if data_dir is not None else s.data_dir, rows=self.rows, mtp=s.mtp, custom_id=s.custom_id,
+                                 data_dir=data_dir if data_dir is not None else s.data_dir, rows=self.rows, mtp=s.mtp, custom_id=s.custom_id, loop=s.loop, ple=s.ple,
                                  drafting=modelstate.resolved_drafting(s.drafting, s.family, **auto_signals(self.catalog, s, s.family)))
 
     def default_folder(self) -> Path:
@@ -400,7 +407,7 @@ class Ctx:
             from serve.server import engine_args
             import contextlib
             import io
-            d = derive_config(apply_choices(cfg, s), s, bool_flags=tune_knobs.BOOL_FLAGS, gpus=cards_for_launch(s, self.catalog, base=cfg))
+            d = derive_config(apply_choices(cfg, s), s, bool_flags=tune_knobs.BOOL_FLAGS, gpus=cards_for_launch(s, self.catalog, base=cfg), expert_skip_ok=S.expert_skip_applies(s, self.catalog.computer()))
             if s.parallel:
                 d["parallel"] = s.parallel
             with contextlib.redirect_stdout(io.StringIO()):
@@ -451,14 +458,15 @@ class LaunchApp(App):
         self.current = step_id
         self.show(SCREENS[step_id]())
 
+    def _choose_settings(self, settings: S.LaunchSettings) -> None:
+        guided = self.ctx.guided_extra
+        settings.extra = {key: value for key, value in settings.extra.items() if key not in guided} | guided
+        self.ctx.settings = settings
+
     def begin_setup(self, *, preset: str | None = None, own_files: bool = False) -> None:
         self.ctx.tune_chosen = False
         self.ctx.fresh_setup = not preset
-        if preset:
-            s = store.load(preset)
-            self.ctx.settings = s
-        else:
-            self.ctx.settings = S.LaunchSettings()
+        self._choose_settings(store.load(preset) if preset else S.LaunchSettings())
         self.ctx.start_own_files = own_files
         self.ctx.picked_in_list = False
         self.ctx.invalidate_rows()
@@ -482,8 +490,7 @@ class LaunchApp(App):
 
     # ---- starting
     def start_preset(self, name: str) -> None:
-        s = store.load(name)
-        self.ctx.settings = s
+        self._choose_settings(store.load(name))
         self.run_launch()
 
     def show(self, screen) -> None:
@@ -622,8 +629,16 @@ class LaunchApp(App):
         self._save_pending()                         # a runner that never asked (nothing was running) still saves what was chosen
         s = self.ctx.settings
         try:
-            if s.name and store.load(s.name, missing_ok=True) is not None:
-                store.save(s, s.name)
+            saved = store.load(s.name, missing_ok=True) if s.name else None
+            if saved is not None:
+                # Command-line choices are for this start. Explicit saves above have already captured the chosen settings.
+                extra = dict(s.extra)
+                for key, value in self.ctx.guided_extra.items():
+                    if extra.get(key) == value:
+                        extra.pop(key)
+                        if key in saved.extra:
+                            extra[key] = saved.extra[key]
+                store.save(s.copy(extra=extra), s.name)
                 store.touch_used(s.name)
         except Exception:                                # noqa: BLE001
             pass
@@ -664,6 +679,7 @@ def _info_for(result: Result, s: S.LaunchSettings) -> dict:
         pass
     return {"url": result.urls[0] if result.urls else f"http://127.0.0.1:{s.port}", "urls": result.urls, "key": result.key,
             "model": cfg.get("model_name") or "strata", "context": s.context, "name": s.name, "profile": result.profile, "running": True,
+            "lan_url": result.urls[1] if s.access == "lan" and len(result.urls) > 1 else None,
             "tunnel": result.tunnel, "last_run": getattr(result, "last_run", "")}
 
 
@@ -692,7 +708,7 @@ def run_monitor(info: dict, *, keep_default: bool = True, color: str = "auto") -
 
 def run_tui(settings: S.LaunchSettings | None, *, catalog: Catalog | None = None, feed: str | None = None, auto_run: bool = False,
             save: bool = False, open_page: bool = False, move_data: bool = False, retune: bool = False,
-            restart: bool = False) -> int:
+            restart: bool = False, guided_extra: dict[str, str] | None = None) -> int:
     """Open the launch screens. `settings` given and `auto_run`: skip the questions and go straight to the run."""
     catalog = catalog or Catalog()
     print("Looking at this computer…", flush=True)
@@ -708,6 +724,7 @@ def run_tui(settings: S.LaunchSettings | None, *, catalog: Catalog | None = None
         if save:
             store.save(s, s.name)
     ctx = Ctx(catalog=catalog, computer=computer, rows=rows, settings=s, glyphs=Glyphs(), feed=feed, move_data=move_data, retune=retune, restart=restart,
+              guided_extra=dict(guided_extra or {}),
               probe_offline=True)
     app = LaunchApp(ctx, auto_run=auto_run)
     result = app.run()

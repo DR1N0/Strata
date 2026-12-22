@@ -37,6 +37,24 @@ int main() {
     CHECK(wddm_auto_reserve_mib(true, 20 * GiB, 700) == 700);                // integrated wins whatever the size
     CHECK(wddm_auto_reserve_mib(false, 20 * GiB, 3000) == 3000);             // a larger reserve is never lowered
     CHECK(wddm_auto_reserve_mib(true, 94027ull << 20, 3000) == 3000);
+    // #8724: the late allocation an integrated GPU prices after its auto cache
+    CHECK(uma_late_alloc_mib(nullptr) == kUmaLateAllocMib);
+    CHECK(uma_late_alloc_mib("") == kUmaLateAllocMib);                       // empty: not set
+    CHECK(uma_late_alloc_mib("0") == 0);
+    CHECK(uma_late_alloc_mib("4096") == 4096);
+    CHECK(uma_late_alloc_mib("x") == kUmaLateAllocMib);                      // not a number: ignored
+    CHECK(uma_late_alloc_mib("-1") == kUmaLateAllocMib);
+    CHECK(uma_late_alloc_mib("12k") == kUmaLateAllocMib);
+    // #8724: the native-pack loop's cap.  An explicit --expert-cache N: its budget, within the room.
+    CHECK(native_cache_cap_bytes(false, 10 * GiB, 25 * GiB, -1) == 10 * GiB);
+    CHECK(native_cache_cap_bytes(false, 30 * GiB, 25 * GiB, -1) == 25 * GiB);
+    CHECK(native_cache_cap_bytes(false, 10 * GiB, 25 * GiB, 5 * GiB) == 10 * GiB);   // the UMA bytes are for auto only
+    // auto on a discrete card: the room
+    CHECK(native_cache_cap_bytes(true, 10 * GiB, 25 * GiB, -1) == 25 * GiB);
+    // auto on an integrated GPU (890M: 25 GiB of GTT free, the UMA sizing gave 15.6 GiB): the UMA bytes, never the whole pool
+    CHECK(native_cache_cap_bytes(true, 17 * GiB, 25 * GiB, 15 * GiB) == 15 * GiB);
+    CHECK(native_cache_cap_bytes(true, 17 * GiB, 12 * GiB, 15 * GiB) == 12 * GiB);   // less room than that: the room
+    CHECK(native_cache_cap_bytes(true, 17 * GiB, 25 * GiB, 0) == 0);                 // the UMA sizing left nothing: no cache
     // the pinned complement cap with batch slots (UD-Q4_K_XL, 131,072 tokens: 1.55 GiB of pinned K/V a session, the main one and each slot)
     {
         const uint64_t kv = GiB * 155 / 100;
@@ -61,6 +79,13 @@ int main() {
         CHECK(uma_pinned_complement_cap_bytes(kv * 14) > 0);                  // 14 sessions: 1.05 GiB left
         CHECK(uma_pinned_complement_budget_bytes(kv * 5) == uma_pinned_complement_cap_bytes(kv * 5));   // above zero the budget is the cap itself
     }
+    // 96/32 BIOS split carve-out all-VRAM mode on Windows gfx1151
+    CHECK(uma_carveout_all_vram_default(true, true, false, 31 * GiB, 104 * GiB, 20 * GiB));
+    CHECK(!uma_carveout_all_vram_default(true, true, false, 63 * GiB, 63 * GiB, 20 * GiB));    // 64/64 split keeps host arena
+    CHECK(!uma_carveout_all_vram_default(true, true, false, 31 * GiB, 50 * GiB, 20 * GiB));    // small GPU pool
+    CHECK(!uma_carveout_all_vram_default(true, true, false, 31 * GiB, 64 * GiB, 52 * GiB));    // experts do not fit with 16 GiB headroom
+    CHECK(!uma_carveout_all_vram_default(true, false, false, 31 * GiB, 104 * GiB, 20 * GiB));  // prefill borrows cache slots
+    CHECK(!uma_carveout_all_vram_default(false, true, false, 31 * GiB, 104 * GiB, 20 * GiB));  // non-gfx1151 / Linux
     if (fails == 0) std::printf("uma_cache_test: all checks passed\n");
     return fails == 0 ? 0 : 1;
 }

@@ -69,7 +69,7 @@ void round_trip(CheckpointRange g, CheckpointRange q, bool has_ple = true) {
     std::string err;
     size_t scrubbed = 0, affected = 0;
     unsigned folds = 0;
-    require(src.carve(g, q, has_ple).save(image, [&] { ++folds; }, scrubbed, err), "save carve");
+    require(src.carve(g, q, has_ple).save(image, [&] { ++folds; }, 0, scrubbed, err), "save carve");
     require(folds == 1 && scrubbed == 0 && image.dev_tag == 0 && image.ids == std::vector<int32_t>{7, 8, 9},
             "save folds once and keeps token metadata, not obsolete device tag");
     require(image.gdn.size() == (size_t) g.count * 8 && image.ple.size() == (has_ple ? 8u : 0u) &&
@@ -83,7 +83,7 @@ void round_trip(CheckpointRange g, CheckpointRange q, bool has_ple = true) {
         for (size_t row = 0; row < 3; ++row)
             require(word(image.tails, 3*j+row) == original.tail[q.first+j][row], "three canonical raw tail rows");
     }
-    require(dst.carve(g, q, has_ple).restore(image, scrubbed, affected, err), "restore carve");
+    require(dst.carve(g, q, has_ple).restore(image, 0, scrubbed, affected, err), "restore carve");
     WindowState expected = untouched;
     for (int64_t i = g.first; i < g.first + g.count; ++i) {
         expected.gdn[i] = original.gdn[i];
@@ -110,26 +110,26 @@ void rejects_before_writing() {
     size_t scrubbed = 0, affected = 0;
     constexpr CheckpointRange g{1, 3}, q{1, 2};
     const auto valid = src.carve(g, q);
-    require(valid.save(image, [] {}, scrubbed, err), "prepare original checkpoint");
+    require(valid.save(image, [] {}, 0, scrubbed, err), "prepare original checkpoint");
     for (auto field : {&ConversationCheckpoint::gdn, &ConversationCheckpoint::ple, &ConversationCheckpoint::tails,
                        &ConversationCheckpoint::dead, &ConversationCheckpoint::block_pos}) {
         auto bad = image;
         (bad.*field).pop_back();
-        require(!dst.carve(g, q).restore(bad, scrubbed, affected, err) && target == untouched,
+        require(!dst.carve(g, q).restore(bad, 0, scrubbed, affected, err) && target == untouched,
                 "bad payload is rejected before any write");
     }
-    require(!dst.carve({-1, 3}, q).restore(image, scrubbed, affected, err) && target == untouched,
+    require(!dst.carve({-1, 3}, q).restore(image, 0, scrubbed, affected, err) && target == untouched,
             "negative ordinal is rejected before any write");
-    require(!dst.carve(g, {2, 2}).restore(image, scrubbed, affected, err) && target == untouched,
+    require(!dst.carve(g, {2, 2}).restore(image, 0, scrubbed, affected, err) && target == untouched,
             "out-of-window range is rejected before any write");
     dst.dead[2].bytes = 3;
-    require(!dst.carve(g, q).restore(image, scrubbed, affected, err) && target == untouched,
+    require(!dst.carve(g, q).restore(image, 0, scrubbed, affected, err) && target == untouched,
             "short late buffer is rejected before any write");
     dst.dead[2].ptr = nullptr;
     dst.dead[2].bytes = 4;
     unsigned folds = 0;
     const auto prior = image.gdn;
-    require(!dst.carve(g, q).save(image, [&] { ++folds; }, scrubbed, err) && folds == 0 && image.gdn == prior,
+    require(!dst.carve(g, q).save(image, [&] { ++folds; }, 0, scrubbed, err) && folds == 0 && image.gdn == prior,
             "missing late buffer is rejected before fold or image mutation");
 }
 
@@ -141,14 +141,14 @@ void legacy_tail_and_scrub() {
     std::string err;
     size_t scrubbed = 0, affected = 0;
     constexpr CheckpointRange g{3, 1}, q{2, 1};
-    require(src.carve(g, q).save(image, [] {}, scrubbed, err) && scrubbed == 1 && word(image.gdn, 0) == 0 &&
+    require(src.carve(g, q).save(image, [] {}, 0, scrubbed, err) && scrubbed == 1 && word(image.gdn, 0) == 0 &&
             original.gdn[3] == 0x7f800000, "save scrubs its image without touching the live layer");
     const uint32_t nan = 0x7fc00000;
     std::memcpy(image.gdn.data() + 4, &nan, 4);
     image.tails.resize(sizeof(original.tail[2]));
     std::memcpy(image.tails.data(), original.tail[2].data(), image.tails.size());
     target.tail[2].fill(0);
-    require(dst.carve(g, q).restore(image, scrubbed, affected, err) && scrubbed == 1 && affected == 1 &&
+    require(dst.carve(g, q).restore(image, 0, scrubbed, affected, err) && scrubbed == 1 && affected == 1 &&
             target.gdn[3] == 0 && target.conv[3] == 0 && target.tail[2] == original.tail[2],
             "restore scrubs GDN and accepts the legacy four-row tail for the same carve");
 }

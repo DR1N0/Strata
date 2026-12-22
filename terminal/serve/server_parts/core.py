@@ -255,21 +255,37 @@ def dead_markup_tail(text: str) -> tuple[int, str] | None:
 
 
 def markup_names(text: str) -> list[str]:
-    """The names written in the `<function=NAME>` openers of a piece of text."""
-    return [m.group(1).strip() for m in re.finditer(r"<function=([^<>\n]+?)>", text)]
+    """The names written in `<function=NAME>` or JSON `<tool_call>` openers of a piece of text."""
+    out = [m.group(1).strip() for m in re.finditer(r"<function=([^<>\n]+?)>", text)]
+    for m in re.finditer(r"<tool_call>\s*\{[^{}]*?\"name\"\s*:\s*\"([^\"\\\n]+)\"", text, re.S):
+        name = m.group(1).strip()
+        if name and name not in out:
+            out.append(name)
+    return out
 
 
-def tool_retry_note(reason: str, names: list[str], declared: list[str], near: str | None) -> str:
+def tool_retry_note(reason: str, names: list[str], declared: list[str], near: str | None, *, form: str = "xml") -> str:
     """(a): the user-turn note the one retry reads: why the call was not run, the declared tools, the hint."""
     what = {"rejected": "it names " + ", ".join(f"`{x}`" for x in names) + ", which is not one of the tools you can call",
             "cut_off": "it was cut off before its end",
             "unreadable": "it is not in a form that can be read"}[reason]
     listed = ", ".join(declared[:40]) + (f" and {len(declared) - 40} more" if len(declared) > 40 else "")
     hint = f" Did you mean `{near}`?" if near else ""
+    if form == "json":
+        example = f'{CALL_START}\n{{"name": "TOOL_NAME", "arguments": {{"PARAMETER_NAME": "value"}}}}\n{CALL_END}\n'
+    elif form == "inkling":
+        example = 'TOOL_NAME<|content_invoke_tool_json|>{"name": "TOOL_NAME", "args": {"PARAMETER_NAME": "value"}}<|end_message|>\n'
+    elif form == "hy4":
+        example = '<tool_calls:opensource><tool_call:opensource>TOOL_NAME<arg_key:opensource>PARAMETER_NAME</arg_key:opensource><arg_value:opensource>value</arg_value:opensource></tool_call:opensource></tool_calls:opensource>\n'
+    else:
+        example = f"{CALL_START}\n{FUNC_START}TOOL_NAME>\n<parameter=PARAMETER_NAME>\nvalue\n</parameter>\n{FUNC_END}\n{CALL_END}\n"
     return (f"[Strata server] Your last reply ended with a tool call that was not run: {what}.{hint} The tools you can "
             f"call are: {listed}. Write the call again in this form, with a tool from that list:\n"
-            f"{CALL_START}\n{FUNC_START}TOOL_NAME>\n<parameter=PARAMETER_NAME>\nvalue\n</parameter>\n{FUNC_END}\n{CALL_END}\n"
+            f"{example}"
             "or answer in plain text if no tool is needed.")
+
+
+_EMPTY_ENVELOPES = re.compile(r"\s*(?:<tool_call>\s*</tool_call>\s*)+")   # only empty `<tool_call></tool_call>` pairs
 
 
 class ToolMarkupHold:
@@ -332,7 +348,9 @@ class ToolMarkupHold:
         return out
 
     def release(self) -> list:
-        evs, self.held, self.text, self.closed = self.held, [], "", False
+        evs, empty, self.held, self.text, self.closed = self.held, self.calls and _EMPTY_ENVELOPES.fullmatch(self.text), [], "", False
+        if empty:                                       # a real call came out beside it: nothing in it to read, so not answer text
+            return []
         return [self._send(ev) for ev in evs]
 
     def drop(self) -> str:
@@ -407,6 +425,7 @@ def request_timings(prompt_tokens: int, generated: int, last: dict) -> dict | No
     return {"cache_n": cache_n, "prompt_n": prompt_n, "prompt_ms": round(prompt_ms, 1),
             "prompt_per_token_ms": round(prompt_ms / prompt_n, 3) if prompt_n else None,
             "prompt_per_second": round(prompt_n / (prompt_ms / 1000), 1) if prompt_n and prompt_ms > 0 else None,
+            **({"wrapup_ms": round(float(last["wrapup_ms"]), 1)} if last.get("wrapup_ms") else {}),
             "predicted_n": generated, "predicted_ms": round(decode_ms, 1) if decode_ms is not None else None,
             "predicted_per_token_ms": round(decode_ms / decoded, 3) if decoded and decode_ms is not None else None,
             "predicted_per_second": round(decoded / (decode_ms / 1000), 1) if decoded and decode_ms and decode_ms > 0 else None,
@@ -416,7 +435,12 @@ def request_timings(prompt_tokens: int, generated: int, last: dict) -> dict | No
 
 
 def request_stats(segments: list[dict]) -> dict:
-    """Keep input/cache accounting at the original API boundary and total native work across continuations."""
+    """Keep input/cache accounting at the original API boundary and total native work across continuations.
+    #7430: prompt_ms is the time the client's prompt took to read, so only the first pass counts it.  A later
+    pass (the thinking budget's wrap-up, a reply written again) reads what the model wrote, not the prompt: its
+    read time is kept in wrapup_ms, so prompt_per_second stays the prompt's own rate.  A segment that does not
+    say which pass it is (tests, a slot leg) keeps the old sum, and so do yielded-prefill legs, which
+    prefill_leg_stats() merges before they reach here."""
     if not segments:
         return {}
     result = dict(segments[-1])
@@ -425,12 +449,28 @@ def request_stats(segments: list[dict]) -> dict:
             result[key] = segments[0][key]
         else:
             result.pop(key, None)
-    for key in ("prompt_ms", "decode_ms", "generated", "drafts_offered", "drafts_accepted",
+    first = [segment for segment in segments if segment.get("pass_n", 1) == 1]
+    if first:
+        later = [segment for segment in segments if segment.get("pass_n", 1) != 1]
+    else:
+        # #879: the one retry deletes the first pass's segment and sends the prompt again, so the earliest
+        # segment left is the pass that read it from token 0: it takes the prompt's own read
+        first, later = segments[:1], segments[1:]
+    result["prompt_ms"] = sum(segment.get("prompt_ms") or 0 for segment in first) \
+        if any(segment.get("prompt_ms") is not None for segment in first) else None
+    if later:
+        # the continuation's own read, so the total native read time is still summed - just not as prompt time
+        result["wrapup_ms"] = sum(segment.get("prompt_ms") or 0 for segment in later) \
+            if any(segment.get("prompt_ms") is not None for segment in later) else None
+    else:
+        result.pop("wrapup_ms", None)
+    for key in ("decode_ms", "generated", "drafts_offered", "drafts_accepted",
                 "hits", "lookups", "offloaded", "ram_blobs", "file_blobs", "file_mb", "experts_streamed"):
         if key in ("decode_ms", "generated") and any(segment.get(key) is None for segment in segments):
             result[key] = None
         elif any(segment.get(key) is not None for segment in segments):
             result[key] = sum(segment.get(key) or 0 for segment in segments)
+    result.pop("pass_n", None)         # #7430: an internal mark, not part of the accounting other callers serialise
     return result
 
 
