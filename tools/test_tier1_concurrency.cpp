@@ -1082,6 +1082,145 @@ void section_h() {
     check(worker_err.empty(), "H: worker returned cleanly: " + worker_err);
 }
 
+// ---- Section I: a mid-prefill cancellation tombstones even without prefix_capture ------------------
+
+// Tectonic: stage_worker.hpp's whole-prompt branch only called remember_cancelled() inside the
+// prefix_capture+entry_bridge arm, then unconditionally forgot it again whenever prefix_capture was
+// unset - the common case, with no entry_bridge at all in this test. The engine's own internal
+// chunking (StageWorkerPrefill's doc comment: "the engine checks [cancelled] between prompt chunks")
+// can already have emit()'d a later position before noticing the cancel flag and returning early, so a
+// real deployment can have that later position loop back as an ordinary decode continuation after the
+// slot is gone - landing on exactly the "no slot and no tombstone: genuinely never started" fatal path
+// the 2026-11-29 fix (kCancelledTombstones) exists to avoid, just reached from prefill instead of from
+// idle-drain. This section reproduces that: a fake prefill() emits one chunk, then reports cancelled;
+// a stale decode continuation for the same request_id follows. Before the fix this kills the worker
+// (stage_worker_run returns false); after it, the stale frame is dropped and the worker keeps serving.
+void section_i() {
+    std::fprintf(stderr, "[section I: prefill cancellation tombstones without prefix_capture]\n");
+
+    BoundarySocket data_listener, signal_listener;
+    int data_port = 0, signal_port = 0;
+    std::string err;
+    check(data_listener.listen_on(0, data_port, err), "I: data listener bound");
+    check(signal_listener.listen_on(0, signal_port, err), "I: signal listener bound");
+
+    StageWorkerConfig cfg;
+    cfg.worker_data_port = data_port;
+    cfg.worker_signal_port = signal_port;
+    cfg.instance_id = "test-i";
+    cfg.lo = 0;
+    cfg.hi = 1;
+    cfg.batch = 1;
+    // Deliberately unset: this is the common (non-speculative) deployment shape, and the one the old
+    // `if (!c.prefix_capture) forget_cancelled(...)` targeted.
+    cfg.prefix_capture = nullptr;
+    cfg.entry_bridge = nullptr;
+
+    StageWorkerCompute compute = [](int, const BoundaryFrame*, int32_t token, int64_t, BoundaryFrame& out,
+                                    std::string&) {
+        out.next_token.assign(1, token + 1);
+        out.n_tensors = 0;
+        return true;
+    };
+    StageWorkerReset reset = [](int, std::string&) { return true; };
+    // Simulates the engine's own internal prompt chunking: emits one chunk for a later position - as if
+    // already handed to the next stage (or, single-stage, already looped back toward decode) - and only
+    // then notices the cancel flag, matching StageWorkerPrefill's documented "checks it between prompt
+    // chunks" behaviour.
+    StageWorkerPrefill prefill = [](int, const int32_t*, int64_t, int64_t pos0, const float*, int64_t,
+                                    const std::atomic<bool>*, const StageWorkerEmit& emit,
+                                    std::string& fail_err) {
+        BoundaryFrame chunk;
+        chunk.kind = kBoundaryPrompt;
+        chunk.pos0 = pos0;
+        chunk.rows = 1;
+        chunk.next_token = {1};
+        if (!emit(chunk)) return false;
+        // Unconditional, not a read of *cancelled: the behaviour under test is what stage_worker_run's
+        // caller does with an err=="cancelled" return after a chunk has already reached the wire, which
+        // is exactly what happens once the real engine's own periodic check (between prompt chunks,
+        // per StageWorkerPrefill's doc comment) reads the flag true.
+        fail_err = "cancelled";
+        return false;
+    };
+
+    std::string worker_err;
+    StageWorkerStats stats;
+    std::thread worker([&] {
+        stage_worker_run(cfg, compute, reset, prefill, &stats, worker_err);
+    });
+
+    BoundarySocket data_conn, signal_conn;
+    check(data_listener.accept_one(data_conn, err), "I: data connection accepted");
+    check(daemon_hello(data_conn, "test-i", 0, 1), "I: data hello");
+    check(signal_listener.accept_one(signal_conn, err), "I: signal connection accepted");
+    check(daemon_hello(signal_conn, "test-i", 0, 1), "I: signal hello");
+    check(daemon_recv_ready(data_conn), "I: ready");
+
+    auto send_frame = [&](BoundaryFrame f) {
+        std::vector<uint8_t> bytes;
+        std::string serr;
+        if (!boundary_serialize(f, bytes, serr)) { check(false, "I: serialize: " + serr); return; }
+        if (!data_conn.send_frame(bytes, serr)) check(false, "I: send: " + serr);
+    };
+    auto recv_frame = [&]() -> BoundaryFrame {
+        std::vector<uint8_t> bytes;
+        std::string rerr;
+        BoundaryFrame f;
+        if (!data_conn.recv_frame(bytes, rerr, 1 << 20)) { check(false, "I: recv: " + rerr); return f; }
+        if (!boundary_deserialize(bytes.data(), bytes.size(), f, rerr)) check(false, "I: deserialize: " + rerr);
+        return f;
+    };
+
+    // A whole-prompt request (rows > 1 takes the prefill branch regardless of prefix_head/prefix_capture).
+    BoundaryFrame prompt;
+    prompt.kind = kBoundaryPrompt;
+    prompt.request_id = 777;
+    prompt.pos0 = 0;
+    prompt.rows = 5;
+    prompt.next_token = {1, 2, 3, 4, 5};
+    send_frame(prompt);
+
+    // The chunk the fake prefill() emitted before it saw the cancel flag.
+    BoundaryFrame emitted = recv_frame();
+    check(emitted.kind == kBoundaryPrompt && emitted.request_id == 777,
+          "I: prefill's own chunk reached the wire before cancellation was noticed");
+
+    // The stale continuation: in a real deployment this is the position the emitted chunk above would
+    // eventually cause to loop back. Sent directly here since this test has no real downstream to do
+    // the looping - the fix under test is what stage_worker_run does when it arrives.
+    BoundaryFrame stale;
+    stale.kind = kBoundaryRows;
+    stale.request_id = 777;
+    stale.pos0 = 3;
+    stale.rows = 1;
+    stale.next_token = {4};
+    send_frame(stale);
+
+    // A second, unrelated request proves the worker is still alive and serving, not wedged behind a
+    // return-false it should not have taken.
+    BoundaryFrame fresh;
+    fresh.kind = kBoundaryRows;
+    fresh.request_id = 900;
+    fresh.pos0 = 0;
+    fresh.rows = 1;
+    fresh.next_token = {10};
+    send_frame(fresh);
+    BoundaryFrame out = recv_frame();
+    check(out.request_id == 900 && out.next_token[0] == 11,
+          "I: the worker served a fresh request after dropping the stale continuation, not crashed");
+
+    {
+        json sd; sd["type"] = "shutdown"; sd["deadline_ms"] = 2000;
+        const std::string text = sd.dump();
+        std::vector<uint8_t> bytes(text.begin(), text.end());
+        std::string serr;
+        signal_conn.send_frame(bytes, serr);
+    }
+    worker.join();
+    check(worker_err.empty(), "I: stage_worker_run returned cleanly: " + worker_err);
+}
+
 }  // namespace
 
 int main() {
@@ -1093,6 +1232,7 @@ int main() {
     section_f();
     section_g();
     section_h();
+    section_i();
     std::fprintf(stderr, "\n%d checks, %d failed\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

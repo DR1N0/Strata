@@ -261,6 +261,46 @@ fallback——那里的 cancel 本来指的就是"这个 stage 正在算的请�
 "64 checks / 75 checks 全过"是那次改动当时的口径，之后一直没有再跑。改成端口字段后
 Section A–E 全部恢复通过，它们是本次 Section F 之外的既有回归。
 
+## 2026-12-31：prefill 取消在未启用 prefix_capture 时仍然漏掉 tombstone
+
+Tectonic 实测（真模型，单机，无 split）：一次短 prompt 对话之后，`worker: a position refuses to
+continue request N at pos 286 (no slot and no tombstone: genuinely never started)`，引擎进程以
+exit status 1 退出，被 Go 侧自动重启；现象是"一次输入异常之后，后续所有交互都不正常，重启 cluster
+也无效，只有完全退出 Tectonic 才恢复"。
+
+**根因（`stage_worker.hpp` 的整段提示词 prefill 分支）**：2026-11-29 的 tombstone 修复
+（`kCancelledTombstones`/`remember_cancelled`/`was_cancelled_before`，见上面那一节）只堵住了
+"idle-drain 取消" 和 "逐位置 decode 取消" 这两条路径；整段提示词的 prefill 分支
+（`in.kind == kBoundaryPrompt && in.rows > 1` 那条，自己内部分块、通过 `emit` 把算出来的分块
+提前发给下游，"between prompt chunks" 才检查一次取消标志）有自己单独的取消处理，而它的
+`remember_cancelled` 只在 `c.prefix_capture && c.entry_bridge && resolve(...)` 成立时才调用，
+紧接着不管分支是否命中都执行 `release_slot`；再下面一行 `if (!c.prefix_capture)
+forget_cancelled(...)`——`prefix_capture` 没启用（本次默认、最常见的部署形态）时，这一行等于
+对一个从未被 remember 过的 request_id 调用 forget，是彻底的 no-op，但语义上看起来像"已经妥善
+清理"。于是：prefill 内部分块已经 emit 出去的、位置更靠后的那一块，一旦像真实部署里那样绕回来
+变成一条普通 decode 续帧，`find_slot` 返回 -1，`was_cancelled_before` 也是 false（压根没记过）
+——正中 2026-11-29 那次修复想避免的 fatal 分支，只是这次是从 prefill 取消触发，不是从
+idle-drain 触发。
+
+**修法**：`remember_cancelled(in.request_id)` 挪到 `err == "cancelled"` 分支里无条件执行（不再
+挂在 `prefix_capture` 条件下），删掉紧跟着的 `if (!c.prefix_capture) forget_cancelled(...)`——
+让 64 条目的有界 LRU 自然淘汰，和文件里其余 8 处 `remember_cancelled` 调用点的方式一致，也是
+2026-11-29 那次提交说明里原本写明的设计意图（"bounded... rather than cleared only by the
+entry's kBoundaryEnd"）；这一行此前的存在本身就违反了那条意图，不是这次改动引入的新约束。
+
+**验证**：`tools/test_tier1_concurrency.cpp` 新增 Section I（194 checks, 0 failed）：无
+`prefix_capture`、无 `entry_bridge` 的 stage 上，一个 rows=5 的整段提示词请求，fake `prefill`
+先 `emit` 一个分块再报告 cancelled，随后发一条同 request_id、pos0=3 的普通 decode 续帧（模拟
+分块绕回来）。**反向对照做过**：把修复 revert 回 `if (!c.prefix_capture) forget_cancelled(...)`
+后，Section I 精确挂在这三条检查上（195 checks, 3 failed：`recv: the other stage closed the
+connection`、"worker served a fresh request after dropping the stale continuation" 失败、
+`stage_worker_run returned cleanly` 失败，日志里能看到原始的
+"no slot and no tombstone: genuinely never started"）——和用户实测日志的措辞逐字一致。
+
+此修复独立于 Tectonic 侧 Playground 对话历史从不清空的问题（后者解释"为什么重启 cluster 也没用"
+——浏览器端状态和引擎侧状态是两回事，engine 进程重启清的是后者，清不掉前者），两边都是真问题，
+分别在各自仓库修。
+
 
 
 1. **产品逻辑不进引擎。** runner、orch、编排、测试框架全部放 Tectonic。哪怕代码要贴着引擎写，

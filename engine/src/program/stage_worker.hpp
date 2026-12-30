@@ -1268,7 +1268,6 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
                         if (!finish_snapshot(in.request_id, false) ||
                             !control_send_error(link, tectonic_id, "cancelled", "request cancelled", err)) return false;
                         c.entry_bridge->release(in.request_id);
-                        remember_cancelled(in.request_id);
                     }
                     // The upstream abandoned this request mid-prefill. Stop this slot, free it, and keep
                     // the engine - dying here would take every other in-flight request with it.
@@ -1279,7 +1278,17 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
                         std::lock_guard<std::mutex> lock(state_mu);
                         release_slot(in.request_id);
                     }
-                    if (!c.prefix_capture) forget_cancelled(in.request_id);
+                    // Tombstone unconditionally, not just when prefix_capture is on: the engine's own
+                    // internal chunking (see the comment above this block - "the chunking is the engine's
+                    // rather than the wire's") can have already emitted later-position frames before this
+                    // prefill() call noticed the cancel flag and returned early, exactly the same
+                    // already-in-flight-continuation race the 2026-11-29 fix above covers for decode. The
+                    // previous unconditional forget_cancelled() right after release_slot undid that for
+                    // every request that did not use prefix_capture - the common case - leaving decode's
+                    // "no slot and no tombstone" fatal path reachable the moment one of those already-sent
+                    // frames arrived after this release. Let the bounded LRU in remember_cancelled() age
+                    // this out instead of forgetting it here ourselves.
+                    remember_cancelled(in.request_id);
                     err.clear();
                     continue;
                 }
