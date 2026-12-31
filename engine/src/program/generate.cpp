@@ -36727,6 +36727,26 @@ int main(int argc, char** argv) {
             // would commit a batch window that was never run.
             return primed ? stage_ver.commit_slots(re) : true;
         };
+        // Tectonic (2026-12-31): a `gen` message's own sampling, applied to the slot queue_gen
+        // (stage_worker.hpp) resolved for it before any frame for that request is processed - the
+        // per-request counterpart to the one, process-wide `stage_ver.set_sampling(sp)` call above (this
+        // function's own setup, from the CLI flag), which until now was the only sampling --tectonic ever
+        // applied: fixed at this process's own start, shared by every request on every slot. Field mapping
+        // copied verbatim from --serve's own request_sampling (generate.cpp:27260) so a client that sends
+        // none of these fields - every client before this change - gets exactly today's behaviour: greedy,
+        // no sentinel invented.
+        auto sampling_stage = [&](int slot, const strata::core::GenFields& gf, std::string& re) -> bool {
+            (void) re;
+            strata::kernels::SamplerParams rsp;
+            rsp.greedy = gf.temperature <= 0.0f;
+            rsp.temperature = gf.temperature;
+            rsp.top_p = gf.top_p;
+            rsp.top_k = gf.top_k;
+            rsp.seed = gf.seed ? gf.seed
+                               : (unsigned long long) std::chrono::steady_clock::now().time_since_epoch().count();
+            stage_ver.set_slot_sampling(slot, rsp);
+            return true;
+        };
         bool ok = false;
         // The mesh form: this engine links to the daemon's two endpoints, listens on nothing, and knows no
         // topology. It is the only stage form left: the ring's --listen/--downstream/--orch path was removed
@@ -36822,7 +36842,7 @@ int main(int argc, char** argv) {
             };
         }
         ok = strata::program::stage_worker_run(wc, compute_stage, reset_stage, prefill_stage,
-                                               &worker_stats, err);
+                                               &worker_stats, err, sampling_stage);
         if (!ok) std::fprintf(stderr, "stage: %s\n", err.c_str());
         return ok ? 0 : 1;
     }

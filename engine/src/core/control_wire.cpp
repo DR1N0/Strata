@@ -193,6 +193,10 @@ bool control_send_gen(BoundarySocket& sock, const GenFields& f, std::string& err
     j["max_new"] = f.max_new;
     j["session_id"] = f.session_id;
     if (!f.frontend_instance_id.empty()) j["frontend_instance_id"] = f.frontend_instance_id;
+    j["temperature"] = f.temperature;
+    j["top_p"] = f.top_p;
+    j["top_k"] = f.top_k;
+    j["seed"] = f.seed;
     return send_json(sock, j, err);
 }
 
@@ -211,6 +215,13 @@ bool gen_from_json(const json& j, GenFields& out, std::string& type_out, std::st
     out.max_new = j.value("max_new", 0);
     out.session_id = j.value("session_id", uint64_t(0));
     out.frontend_instance_id = j.value("frontend_instance_id", std::string());
+    // Same "unspecified" convention as --serve's request_sampling defaults (see GenFields): a sender
+    // that omits these fields entirely - every caller before this change - gets greedy, top_p=1,
+    // top_k=20, a fresh seed, unchanged.
+    out.temperature = j.value("temperature", 0.0f);
+    out.top_p = j.value("top_p", 1.0f);
+    out.top_k = j.value("top_k", 20);
+    out.seed = j.value("seed", uint64_t(0));
     return true;
 }
 }  // namespace

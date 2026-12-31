@@ -128,6 +128,15 @@ struct GenFields {
     // is written into the boundary frame instead of acted on here).
     uint64_t session_id = 0;
     std::string frontend_instance_id; // empty for callers without a verified text frontend
+    // Per-request sampling (Tectonic ADR 0005 addendum, 2026-12-31): same field names and the same
+    // "unspecified" convention as --serve's own request_sampling lambda (generate.cpp), so a caller
+    // that sends none of these gets exactly today's behaviour - greedy, nothing invented. Do not read
+    // these as "0 means off" in general: temperature's <= 0 IS the greedy signal (not a sentinel), and
+    // seed's 0 means "pick one from the clock when sampling is actually enabled", not "seed zero".
+    float temperature = 0.0f;   // <= 0 (the default) means greedy, same convention as request_sampling
+    float top_p = 1.0f;
+    int top_k = 20;
+    uint64_t seed = 0;
 };
 bool control_send_gen(BoundarySocket& sock, const GenFields& f, std::string& err);
 /// `type_out` lets a caller peek what arrived without guessing; a non-"gen" message here is a protocol

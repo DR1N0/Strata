@@ -301,6 +301,45 @@ connection`、"worker served a fresh request after dropping the stale continuati
 ——浏览器端状态和引擎侧状态是两回事，engine 进程重启清的是后者，清不掉前者），两边都是真问题，
 分别在各自仓库修。
 
+## 2026-12-31（续）：`--tectonic` 的采样参数从"进程启动时固定一次"改成按请求生效
+
+**现状**：`--tectonic` 的 entry stage 只在 stage 启动时调用了一次全局的
+`stage_ver.set_sampling(sp)`（`generate.cpp:36394`，`sp` 来自进程启动时的 CLI flag），此后所有请求
+共享这同一份采样配置——做不到"这次请求要确定性贪婪、那次请求要加温度绕开退化循环"，而
+`Verifier::set_slot_sampling(slot, sp)` 这个按槽位生效的现成 API `--serve` 早就在用
+（`generate.cpp:31589` 的 `request_sampling` lambda，字段默认值本身就是"客户端未指定任何采样
+参数"时的样子，且落在贪婪分支）。
+
+**修法**：
+- `engine/include/strata/core/control_wire.hpp`：`GenFields` 加四个字段
+  `temperature`/`top_p`/`top_k`/`seed`，默认值逐字照抄 `request_sampling`（`temperature=0.0f` 即
+  贪婪、`top_p=1.0f`、`top_k=20`、`seed=0`），不发明新哨兵值。
+- `engine/src/core/control_wire.cpp`：`control_send_gen`/`gen_from_json`（供 `control_recv_gen`/
+  `control_parse_gen` 共用）加上这四个字段的 JSON 序列化/解析，和现有字段同一写法，JSON 消息不涉及
+  版本号。
+- `engine/src/program/stage_worker.hpp`：新增可选回调类型 `StageWorkerSetSampling`
+  （`bool(int slot, const core::GenFields&, std::string&)`），作为 `stage_worker_run` 的新参数（有
+  `= nullptr` 默认值，所以 Section A–I 等既有调用点不用跟着改签名）。`queue_gen` 里，在确定了这个
+  `gen` 要进哪个 slot 之后（`find_slot`/`ensure_slot`，和已有 prefix-capture 分支同一套查找方式），
+  若回调非空就调用它，把 `GenFields` 传进去——这一步在任何帧真正被处理之前完成，`set_sampling` 为
+  `nullptr` 时整段代码直接跳过，对现有部署零行为变化。
+- `engine/src/program/generate.cpp`：紧挨着 `reset_stage`/`compute_stage`（`:36565`/`:36600`）新增
+  `sampling_stage` 闭包，字段映射完全照抄 `request_sampling`（`sp.greedy = gf.temperature <= 0.0f`，
+  `seed` 为 0 时用 `steady_clock` 现取一个，和 `request_sampling` 写法一致），调用
+  `stage_ver.set_slot_sampling(slot, sp)`，作为新参数传给 `stage_worker_run`。原有的一次性
+  `stage_ver.set_sampling(sp)` 调用保留不动，仍是任何 slot 在 `gen` 到达前的默认兜底。
+
+**验证**：`tools/test_tier1_concurrency.cpp` 新增 Section J（210 checks, 0 failed，即 Section I 为止
+的 194 加上 J 的 16 条）。`cfg.batch=2`，用真实的 `control_send_gen` 发两个并发 admit（`req-cold`
+temperature=0 贪婪，`req-hot` temperature=0.8/top_p=0.9/top_k=40/seed=12345），fake
+`StageWorkerSetSampling` 记录"哪个 slot 收到了哪个请求的 GenFields"，断言两个请求落在不同 slot、
+各自的采样参数不串台。**做过一次假阳性排查**：`req-cold` 的 `max_new` 最初设成 1，结果两个请求
+实际上先后落在同一个 slot（`req-cold` 单个位置算完就在同一次循环迭代里直接释放了 slot，根本没有
+真正并发过，断言却误判通过）——改成 `max_new=5`（配合 compute() 本来就有的 20ms/position 延迟）
+让 slot 0 在 `req-hot` 被 admit 到 slot 1 之前持续占用，才是真正验证并发隔离的用例；这一步修正本身
+被记录在该 Section 的注释里。`/tmp/test_tier1`（CPU-only，无需真实模型）编译通过、运行全绿；
+Section A–I 的 194 项不受影响。
+
 
 
 1. **产品逻辑不进引擎。** runner、orch、编排、测试框架全部放 Tectonic。哪怕代码要贴着引擎写，

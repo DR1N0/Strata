@@ -1221,6 +1221,147 @@ void section_i() {
     check(worker_err.empty(), "I: stage_worker_run returned cleanly: " + worker_err);
 }
 
+// ---- Section J: per-request GenFields sampling does not cross slots -----------------------------------
+
+void section_j() {
+    std::fprintf(stderr, "[section J: per-request GenFields sampling does not cross slots]\n");
+
+    BoundarySocket data_listener, signal_listener;
+    int data_port = 0, signal_port = 0;
+    std::string err;
+    check(data_listener.listen_on(0, data_port, err), "J: data listener bound");
+    check(signal_listener.listen_on(0, signal_port, err), "J: signal listener bound");
+
+    EntryBridge bridge;
+    StageWorkerConfig cfg;
+    cfg.worker_data_port = data_port;
+    cfg.worker_signal_port = signal_port;
+    cfg.instance_id = "test-j";
+    cfg.lo = 0;
+    cfg.hi = 1;
+    cfg.batch = 2;   // two concurrent admits need two resident slots, not the default one
+    cfg.entry_bridge = &bridge;
+
+    // 20ms/position, same as section B's compute() and for the same reason (its own comment): with no
+    // delay at all, req-cold's single position can finish and free slot 0 before req-hot's gen (sent
+    // immediately after, on the same connection) is even read off the wire - serializing the two onto the
+    // same slot instead of actually overlapping them, which would make this section pass for the wrong
+    // reason (never actually exercising two slots at once).
+    StageWorkerCompute compute = [&](int, const BoundaryFrame*, int32_t token, int64_t, BoundaryFrame& out,
+                                    std::string&) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        out.next_token.assign(1, token + 1);
+        out.n_tensors = 0;
+        return true;
+    };
+    StageWorkerReset reset = [&](int, std::string&) { return true; };
+    StageWorkerPrefill prefill = nullptr;   // the one-token prompts below never reach the prefill path
+
+    // The fake under test: what the real --tectonic closure (generate.cpp's sampling_stage) would have
+    // handed to stage_ver.set_slot_sampling(slot, ...) for each slot. GenFields.request_id (the ORIGINAL
+    // string id, not EntryBridge's internal wire id - queue_gen passes `gf` through unchanged) is what
+    // lets the assertion below tell "this slot's own request" apart from "whichever request last touched
+    // some other slot", which is exactly the failure mode a shared, process-wide SamplerParams used to risk.
+    std::mutex recorded_mu;
+    std::unordered_map<int, GenFields> recorded;
+    StageWorkerSetSampling set_sampling = [&](int slot, const GenFields& gf, std::string&) {
+        std::lock_guard<std::mutex> lock(recorded_mu);
+        recorded[slot] = gf;
+        return true;
+    };
+
+    std::string worker_err;
+    StageWorkerStats stats;
+    std::thread worker([&] { stage_worker_run(cfg, compute, reset, prefill, &stats, worker_err, set_sampling); });
+
+    BoundarySocket data_conn, signal_conn;
+    check(data_listener.accept_one(data_conn, err), "J: data connection accepted");
+    check(daemon_hello(data_conn, "test-j", 0, 1), "J: data hello");
+    check(signal_listener.accept_one(signal_conn, err), "J: signal connection accepted");
+    check(daemon_hello(signal_conn, "test-j", 0, 1), "J: signal hello");
+    check(daemon_recv_ready(data_conn), "J: ready");
+
+    auto recv_json = [&]() -> json {
+        std::vector<uint8_t> bytes;
+        std::string rerr;
+        if (!data_conn.recv_frame(bytes, rerr, 1 << 20)) { check(false, "J: recv json: " + rerr); return json(); }
+        return json::parse(bytes.begin(), bytes.end());
+    };
+
+    // Two concurrent admits on the same connection, each a one-token prompt (no prefill needed - the same
+    // shape as section B's req-C), each through the REAL control_send_gen serializer (not hand-built JSON)
+    // with its own temperature/top_p/top_k/seed - one lands in the greedy default, the other well off it,
+    // so a crossed slot is not accidentally "close enough" to pass. req-cold's max_new is 5, not 1: with 1,
+    // its single position can finish and free slot 0 - entirely inside one compute() call, with no chance
+    // for the main loop to notice req-hot's already-arrived gen in between - before req-hot is ever
+    // admitted, serializing the two onto the SAME slot instead of actually overlapping them (found by
+    // running this section with max_new=1 first: it passed for the wrong reason, both landing on slot 0).
+    // 5 positions at 20ms each keeps slot 0 occupied long enough for req-hot's gen, sent immediately after
+    // on the same connection, to be read and admitted onto slot 1 while req-cold is still mid-generation.
+    GenFields gen_cold;
+    gen_cold.request_id = "req-cold";
+    gen_cold.tokens = {1};
+    gen_cold.max_new = 5;
+    gen_cold.temperature = 0.0f;   // greedy - the unspecified convention (request_sampling's default)
+    gen_cold.top_p = 1.0f;
+    gen_cold.top_k = 20;
+    gen_cold.seed = 0;
+    check(control_send_gen(data_conn, gen_cold, err), "J: sent req-cold's gen (temperature=0, greedy)");
+
+    GenFields gen_hot;
+    gen_hot.request_id = "req-hot";
+    gen_hot.tokens = {9};
+    gen_hot.max_new = 1;
+    gen_hot.temperature = 0.8f;
+    gen_hot.top_p = 0.9f;
+    gen_hot.top_k = 40;
+    gen_hot.seed = 12345;
+    check(control_send_gen(data_conn, gen_hot, err), "J: sent req-hot's gen (temperature=0.8)");
+
+    std::unordered_map<std::string, bool> done_seen;
+    for (int i = 0; i < 40 && (!done_seen["req-cold"] || !done_seen["req-hot"]); ++i) {
+        json msg = recv_json();
+        const std::string type = msg.value("type", "");
+        const std::string rid = msg.value("request_id", "");
+        if (type == "done" && (rid == "req-cold" || rid == "req-hot")) {
+            done_seen[rid] = true;
+        } else if (type != "delta") {
+            check(false, "J: unexpected message while draining: " + msg.dump());
+        }
+    }
+    check(done_seen["req-cold"] && done_seen["req-hot"], "J: both req-cold and req-hot completed");
+
+    {
+        json sd; sd["type"] = "shutdown"; sd["deadline_ms"] = 2000;
+        const std::string text = sd.dump();
+        std::vector<uint8_t> bytes(text.begin(), text.end());
+        std::string serr;
+        check(signal_conn.send_frame(bytes, serr), "J: shutdown sent");
+    }
+    worker.join();
+    check(worker_err.empty(), "J: worker returned cleanly: " + worker_err);
+
+    std::lock_guard<std::mutex> lock(recorded_mu);
+    check(recorded.size() == 2, "J: set_sampling ran for exactly two distinct slots");
+    int cold_slot = -1, hot_slot = -1;
+    for (const auto& kv : recorded) {
+        if (kv.second.request_id == "req-cold") cold_slot = kv.first;
+        if (kv.second.request_id == "req-hot") hot_slot = kv.first;
+    }
+    check(cold_slot >= 0 && hot_slot >= 0 && cold_slot != hot_slot,
+          "J: req-cold and req-hot landed on two different slots");
+    if (cold_slot >= 0) {
+        const auto& g = recorded[cold_slot];
+        check(g.temperature == 0.0f && g.top_p == 1.0f && g.top_k == 20 && g.seed == 0,
+              "J: req-cold's slot got req-cold's own (greedy) sampling, untouched by req-hot");
+    }
+    if (hot_slot >= 0) {
+        const auto& g = recorded[hot_slot];
+        check(g.temperature == 0.8f && g.top_p == 0.9f && g.top_k == 40 && g.seed == 12345,
+              "J: req-hot's slot got req-hot's own sampling, untouched by req-cold");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1233,6 +1374,7 @@ int main() {
     section_g();
     section_h();
     section_i();
+    section_j();
     std::fprintf(stderr, "\n%d checks, %d failed\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

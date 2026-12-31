@@ -102,6 +102,13 @@ using StageWorkerCompute = std::function<bool(int slot, const core::BoundaryFram
 // R, the GDN recurrence, the QSA cache and the PLE history, for THAT slot's SessionState only; an engine
 // that skipped this, or reset the wrong slot, would convolve one request's rows with another's.
 using StageWorkerReset = std::function<bool(int slot, std::string&)>;
+// Called from queue_gen (below) once it has resolved which slot a `gen` message's request will occupy,
+// before any frame for that request is processed - the hook that lets a caller apply THIS request's own
+// sampling (Verifier::set_slot_sampling), the same per-request mechanism --serve already uses, instead of
+// the one, process-wide SamplerParams --tectonic used to be stuck with (docs/FORK_LOG.md, 2026-12-31).
+// Optional: null for any caller that never routes `gen` messages (every section A-I test, a non-entry
+// stage), so only --tectonic's entry-stage caller needs to pass one.
+using StageWorkerSetSampling = std::function<bool(int slot, const core::GenFields&, std::string&)>;
 // The prompt path, run against `slot`'s own SessionState/Prefill binding. Given the whole prompt it computes
 // every position in chunked batches and hands each chunk over AS IT FINISHES, through `emit`. Emitting per
 // chunk is not an optimisation: a 20K prompt's rows are about a gigabyte, so collecting them into one frame
@@ -122,7 +129,8 @@ using StageWorkerPrefill = std::function<bool(int slot, const int32_t* tokens, i
                                               const StageWorkerEmit& emit, std::string& err)>;
 inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerCompute& compute,
                              const StageWorkerReset& reset, const StageWorkerPrefill& prefill,
-                             StageWorkerStats* stats, std::string& err) {
+                             StageWorkerStats* stats, std::string& err,
+                             const StageWorkerSetSampling& set_sampling = nullptr) {
     using namespace core;
     const auto worker_start = std::chrono::steady_clock::now();
 #if defined(__APPLE__)
@@ -674,6 +682,20 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
         // Prefill the prefix/suffix up to (but never including) the final input token. The
         // verifier consumes that token as its first sample-bearing position, cold or warm.
         const int64_t last = (int64_t) gf.tokens.size() - 1;
+        // Apply this request's own sampling before any frame for it is processed - resolving (not
+        // reserving twice: find_slot first, same as the prefix-capture block below) whichever slot it
+        // will occupy. Additive: a null set_sampling (every section A-I test, any caller that is not
+        // --tectonic's entry stage) skips this entirely, so nothing about an existing deployment changes.
+        if (set_sampling) {
+            int slot;
+            {
+                std::lock_guard<std::mutex> lock(state_mu);
+                slot = find_slot(rid);
+                if (slot < 0) slot = ensure_slot(rid);
+            }
+            if (slot < 0) { err = "worker: no slot for request sampling"; return false; }
+            if (!set_sampling(slot, gf, err)) return false;
+        }
         if (prefix_head && c.prefix_capture && !gf.frontend_instance_id.empty() && last > 0 &&
             last <= kBoundaryMaxFrameRows) {
             BoundaryFrame track;
