@@ -1471,6 +1471,16 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
             if (eos) {
                 c.entry_bridge->tokens_so_far(in.request_id, tokens_so_far);
                 more = false;
+                if (tokens_so_far.empty()) {
+                    // DIAG 2027-01-01: the split/ring-closing counterpart of the same check in the
+                    // out.n_tensors==0 branch below - see its comment for what this is investigating.
+                    std::fprintf(stderr,
+                                 "DIAG queue_gen(ring): request %llu (%s) reached eos with zero tokens "
+                                 "produced (sampled=%d, pos0=%lld)\n",
+                                 (unsigned long long) in.request_id, tectonic_id.c_str(), sampled,
+                                 (long long) in.pos0);
+                    std::fflush(stderr);
+                }
             } else {
                 more = c.entry_bridge->record_token(in.request_id, sampled, tokens_so_far);
                 if (!control_send_delta(link, tectonic_id, sampled, err)) return false;
@@ -1584,6 +1594,21 @@ inline bool stage_worker_run(const StageWorkerConfig& c, const StageWorkerComput
             if (eos) {
                 c.entry_bridge->tokens_so_far(in.request_id, tokens_so_far);
                 more = false;
+                if (tokens_so_far.empty()) {
+                    // DIAG 2027-01-01: this is the exact "completion_tokens=0, finish=stop" symptom under
+                    // investigation - the very first decode position this request ever reached produced a
+                    // token is_eos() accepts, before a single real token was recorded. sampled itself (not
+                    // just "eos==true") is what a caller needs to tell "real eos id was genuinely computed"
+                    // apart from "sampled was some other sentinel value (e.g. -1, out.next_token left
+                    // empty) that coincidentally is not an eos id but also never got here to be logged" -
+                    // see the out.n_tensors==0 branch just above this one for how sampled is derived.
+                    std::fprintf(stderr,
+                                 "DIAG queue_gen: request %llu (%s) reached eos with zero tokens produced "
+                                 "(sampled=%d, pos0=%lld)\n",
+                                 (unsigned long long) in.request_id, tectonic_id.c_str(), sampled,
+                                 (long long) in.pos0);
+                    std::fflush(stderr);
+                }
             } else {
                 more = c.entry_bridge->record_token(in.request_id, sampled, tokens_so_far);
                 if (!control_send_delta(link, tectonic_id, sampled, err)) return false;

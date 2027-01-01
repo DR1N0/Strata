@@ -36701,14 +36701,39 @@ int main(int argc, char** argv) {
                 const int32_t toks1[1] = {token};
                 const int64_t poss[1] = {pos};
                 int32_t outs[1] = {-1};
-                if (!stage_ver.run_slot_rows(rows, 1, toks1, poss, &drive_pool_multi, &drive, outs, re) ||
-                    drive.d.failed) {
-                    if (re.empty()) re = "stage: expert worker failed"; return false;
+                const bool rows_ok = stage_ver.run_slot_rows(rows, 1, toks1, poss, &drive_pool_multi, &drive, outs, re);
+                if (!rows_ok || drive.d.failed) {
+                    // DIAG 2027-01-01: this branch returns an error (not a silent "stop"), but until now
+                    // nothing printed it to stderr before propagating - a caller seeing only the final
+                    // "stage: %s" from the top-level ok==false handler could not tell this was where it
+                    // came from, nor whether run_slot_rows itself failed or merely drive.d.failed did.
+                    if (re.empty()) re = "stage: expert worker failed";
+                    std::fprintf(stderr,
+                                 "DIAG compute_stage: run_slot_rows failed slot=%d pos=%lld run_slot_rows_ok=%s "
+                                 "drive_failed=%s err=%s\n",
+                                 slot, (long long) pos, rows_ok ? "true" : "false",
+                                 drive.d.failed ? "true" : "false", re.c_str());
+                    std::fflush(stderr);
+                    return false;
                 }
                 sampled = outs[0];
             }
             if (std::getenv("TECTONIC_DEBUG_COMPUTE")) {
                 std::fprintf(stderr, "DBG compute_stage: slot=%d pos=%lld sampled=%d\n", slot, (long long) pos, sampled);
+            }
+            // DIAG 2027-01-01: unconditional (not gated behind TECTONIC_DEBUG_COMPUTE) but only fires the
+            // rare times `sampled` is actually an eos id - in normal multi-token completions this never
+            // prints, so it carries none of the per-token logging's volume concerns, while still catching
+            // every real occurrence of "this position's computed token is a stop token" at the exact site
+            // that value is produced, before it reaches stage_worker.hpp's own is_eos check downstream.
+            if (o.stop_eos && std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) sampled) != o.eos_ids.end()) {
+                // Cross-reference by slot with the "DIAG sampling_stage" line above (same slot, logged
+                // once per request before any frame runs) to see what greedy/temperature/top_p/top_k was
+                // actually in effect for this slot when this eos token was produced - this line does not
+                // read it back itself to avoid adding a new accessor to Verifier for a diagnostic-only need.
+                std::fprintf(stderr, "DIAG compute_stage: slot=%d pos=%lld produced eos token=%d\n",
+                             slot, (long long) pos, sampled);
+                std::fflush(stderr);
             }
             if (o.layer_end < g.n_layers) {
                 if (!stage_ver.boundary_capture(output, 1, pos, main_cs, re)) return false;
@@ -36744,6 +36769,17 @@ int main(int argc, char** argv) {
             rsp.top_k = gf.top_k;
             rsp.seed = gf.seed ? gf.seed
                                : (unsigned long long) std::chrono::steady_clock::now().time_since_epoch().count();
+            // DIAG 2027-01-01: one line per request (not per token - cheap), to settle whether a
+            // per-request `gen` message's own temperature/top_p/top_k actually reaches this slot's
+            // SamplerParams before the first frame for it is processed, or whether something upstream
+            // (wire parsing, the client omitting the field, a stale slot reassignment) is silently
+            // leaving it greedy despite the caller believing it requested real sampling.
+            std::fprintf(stderr,
+                         "DIAG sampling_stage: request=%s slot=%d temperature=%.4f top_p=%.4f top_k=%d "
+                         "seed=%llu greedy=%s\n",
+                         gf.request_id.c_str(), slot, (double) gf.temperature, (double) gf.top_p, gf.top_k,
+                         (unsigned long long) rsp.seed, rsp.greedy ? "true" : "false");
+            std::fflush(stderr);
             stage_ver.set_slot_sampling(slot, rsp);
             return true;
         };
