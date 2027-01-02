@@ -4286,6 +4286,14 @@ int main(int argc, char** argv) {
             std::printf("strata %s\n", STRATA_VERSION);
             return 0;
         }
+        // `strata --list-devices`: the GPUs the runtime enumerates and whether this binary can run
+        // each, before a model or even a context is loaded. A caller uses this to expose only a card
+        // this engine was compiled for (an incompatible integrated GPU left visible changes the
+        // Windows HIP memory budget and made session allocation fail).
+        if (std::strcmp(argv[i], "--list-devices") == 0) {
+            (void) strata::core::print_gpu_devices(stdout);
+            return 0;
+        }
         // `strata --families`: the GGUF architectures this build runs (setup asks before it installs one)
         if (std::strcmp(argv[i], "--families") == 0) {
             // hy_v4_flash only where STRATA_HY4_FLASH_RUNS is defined (not STRATA_HAVE_HY4_FLASH): the NVIDIA (CUDA) builds with
@@ -5679,7 +5687,19 @@ int main(int argc, char** argv) {
     const int primary_device = [] {
         const char* v = ::strata::program::RuntimeConfig::value("STRATA_PRIMARY_DEVICE");
         const int n = v != nullptr ? std::atoi(v) : 0;
-        return n > 0 ? n : 0;
+        if (n > 0) return n;
+#if defined(STRATA_USE_HIP)
+        // Unset means "device 0". When device 0 is a card this binary has no code for (a Windows
+        // desktop often enumerates its integrated Radeon before the discrete GPU the build targets),
+        // use the first device this binary can actually run instead of failing at startup. When no
+        // visible device is runnable, keep 0 so the existing explicit "not an architecture" error
+        // still names the first card this engine refused.
+        const int count = strata::core::device_count();
+        for (int d = 0; d < count; ++d) {
+            if (strata::core::gpu_arch_problem(d).empty()) return d;
+        }
+#endif
+        return 0;
     }();
     strata::core::set_primary_device(primary_device);
     if (strata::core::rdna23_enabled()) {

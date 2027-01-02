@@ -182,6 +182,12 @@ engine\strata-device.exe --list-devices
 engine\strata-device.exe --selftest
 ```
 
+`strata --list-devices` prints the same listing (including each card's `cannot run:` reason) and
+exits before loading a model. Tectonic uses it to pick the first card the engine binary can run and
+sets `HIP_VISIBLE_DEVICES` to expose only that card: hiding the choice from HIP's primary-device
+option is not enough on Windows, because an incompatible integrated GPU left visible changes the
+memory budget and session allocation can fail.
+
 **Radeon RX 9000 on Windows: starts that hung (#7915, #7967).** A Qwen4 start on a gfx1200 / gfx1201 card now carries `STRATA_VERIFY_ASYNC_LAUNCH=1`, the
 switch the engine already sets for gfx11 and gfx1151: the first verify window is launched from a helper thread, so the thread that serves its doorbells is free.
 Before, about half the cold starts stopped after `captured the 1-token window` and `--batch` deadlocked; with it 10 of 10 starts and 40 to 50 restarts ran. A

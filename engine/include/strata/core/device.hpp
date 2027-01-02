@@ -11,6 +11,7 @@
 // startup so the discrepancy is visible immediately.
 #pragma once
 
+#include <cstdio>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -47,6 +48,12 @@ int device_count();
 // "arch gfx1201, 15.9 GiB" (HIP) or "compute capability 12.0, 11.9 GiB" (CUDA), plus the device's name.  false when
 // the runtime cannot describe it.
 bool device_summary(int ordinal, std::string& name, std::string& detail);
+
+// The same listing as `strata-device --list-devices`, to `out`: one "device N: name" line, its
+// detail line, and (only for a card this binary cannot run) a "  cannot run: ..." line.  Returns the
+// number of devices the runtime enumerates.  Used by `strata --list-devices`, a lightweight mode a
+// caller can run before starting a model to expose only a card this binary was compiled for.
+int print_gpu_devices(std::FILE* out);
 
 // STRATA_PRIMARY_DEVICE (generate.cpp): the ordinal the engine's own session runs on; 0 = the runtime's first
 // visible device (upstream's behavior).  The Windows HIP runtime enumerates the cards in a fixed order no

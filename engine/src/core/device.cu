@@ -110,6 +110,26 @@ bool device_summary(int ordinal, std::string& name, std::string& detail) {
     return true;
 }
 
+int print_gpu_devices(std::FILE* out) {
+    const int count = device_count();
+    if (count == 0) {
+        std::fprintf(out, "(no GPU device)\n");
+        return 0;
+    }
+    for (int ordinal = 0; ordinal < count; ++ordinal) {
+        std::string name, detail;
+        if (!device_summary(ordinal, name, detail)) {
+            std::fprintf(out, "device %d: (the runtime cannot describe it)\n", ordinal);
+            continue;
+        }
+        std::fprintf(out, "device %d: %s\n  %s\n", ordinal, name.c_str(), detail.c_str());
+        if (const std::string why = gpu_arch_problem(ordinal); !why.empty()) {
+            std::fprintf(out, "  cannot run: %s\n", why.c_str());
+        }
+    }
+    return count;
+}
+
 }  // namespace strata::core
 
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
