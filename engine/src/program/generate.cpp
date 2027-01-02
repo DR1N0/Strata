@@ -36481,6 +36481,12 @@ int main(int argc, char** argv) {
         // clears both right after that first token has been sampled, so every later position can
         // stop normally again.
         std::vector<uint8_t> ban_eos_first_pending((size_t) n_slots, 0);
+        // Per slot: the reply tokens of the current Gen for presence_penalty (the engine's web side
+        // passes a 64-token window). Set and cleared by sampling_stage when a Gen starts, appended by
+        // the last stage's compute_stage after each sampled token, and handed to the verifier for the
+        // next position - the same set_slot_history path --serve uses.
+        std::vector<std::vector<int32_t>> gen_penalty_history((size_t) n_slots);
+        std::vector<int> gen_penalty_window((size_t) n_slots, 0);
         const int64_t stage_hc_n = (int64_t) g.hc * g.n_embd;
         auto prefill_stage = [&](int slot, const int32_t* tokens, int64_t n, int64_t pos0, const float* hand_rows,
                                  int64_t hand_elems, const std::atomic<bool>* cancelled,
@@ -36756,6 +36762,16 @@ int main(int argc, char** argv) {
                              slot);
                 std::fflush(stderr);
             }
+            if (o.layer_end >= g.n_layers && slot >= 0 && (size_t) slot < gen_penalty_history.size()) {
+                const int window = gen_penalty_window[(size_t) slot];
+                if (window > 0) {
+                    std::vector<int32_t>& history = gen_penalty_history[(size_t) slot];
+                    history.push_back(sampled);
+                    if ((int) history.size() > window)
+                        history.erase(history.begin(), history.end() - window);
+                    stage_ver.set_slot_history(slot, history.data(), (int64_t) history.size());
+                }
+            }
             if (std::getenv("TECTONIC_DEBUG_COMPUTE")) {
                 std::fprintf(stderr, "DBG compute_stage: slot=%d pos=%lld sampled=%d\n", slot, (long long) pos, sampled);
             }
@@ -36807,6 +36823,8 @@ int main(int argc, char** argv) {
             rsp.top_k = gf.top_k;
             rsp.seed = gf.seed ? gf.seed
                                : (unsigned long long) std::chrono::steady_clock::now().time_since_epoch().count();
+            rsp.penalty_last_n = std::max(gf.penalty_last_n, 0);
+            rsp.penalty_present = gf.penalty_present;
             // DIAG 2027-01-01: one line per request (not per token - cheap), to settle whether a
             // per-request `gen` message's own temperature/top_p/top_k actually reaches this slot's
             // SamplerParams before the first frame for it is processed, or whether something upstream
@@ -36819,6 +36837,12 @@ int main(int argc, char** argv) {
                          (unsigned long long) rsp.seed, rsp.greedy ? "true" : "false");
             std::fflush(stderr);
             stage_ver.set_slot_sampling(slot, rsp);
+            if (o.layer_end >= g.n_layers && slot >= 0 && (size_t) slot < gen_penalty_history.size()) {
+                gen_penalty_history[(size_t) slot].clear();
+                gen_penalty_window[(size_t) slot] = std::max(gf.penalty_last_n, 0);
+                const int32_t none = 0;
+                stage_ver.set_slot_history(slot, &none, 0);
+            }
             // Tectonic no-answer guard: a continuation pass sets ban_eos so the model cannot repeat the
             // exact terminal that just left it without an answer. The bias is per Gen (cleared here on
             // every ordinary Gen) and max_new=1 on the caller's forced pass bounds the exception. -100
@@ -36835,9 +36859,10 @@ int main(int argc, char** argv) {
                 ban_eos_first_pending[(size_t) slot] = gf.ban_eos_first ? 1 : 0;
             }
             if (!stage_ver.set_slot_logit_bias(slot, ban, re)) return false;
-            std::fprintf(stderr, "DIAG sampling_stage: request=%s ban_eos=%s ban_eos_first=%s eos_ids=%zu vocab=%d\n",
+            std::fprintf(stderr, "DIAG sampling_stage: request=%s ban_eos=%s ban_eos_first=%s penalty_present=%.3f penalty_last_n=%d eos_ids=%zu vocab=%d\n",
                          gf.request_id.c_str(), gf.ban_eos ? "true" : "false",
-                         gf.ban_eos_first ? "true" : "false", o.eos_ids.size(), g.n_vocab);
+                         gf.ban_eos_first ? "true" : "false", (double) gf.penalty_present, gf.penalty_last_n,
+                         o.eos_ids.size(), g.n_vocab);
             std::fflush(stderr);
             return true;
         };

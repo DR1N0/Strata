@@ -147,6 +147,11 @@ struct GenFields {
     // both thinking on and off) produces at least one real token instead. When ban_eos is also set,
     // the whole Gen keeps its ban; this flag still marks the same first-token point.
     bool ban_eos_first = false;
+    // Per-request penalties over this Gen's own reply history: presence_penalty is subtracted once
+    // from each token already in the last penalty_last_n generated tokens. 0 / 0 is the engine's off.
+    // Tectonic fills the Qwen3.8 instruct model-card values (1.5 over 64) when the request omits them.
+    float penalty_present = 0.0f;
+    int penalty_last_n = 0;
 };
 bool control_send_gen(BoundarySocket& sock, const GenFields& f, std::string& err);
 /// `type_out` lets a caller peek what arrived without guessing; a non-"gen" message here is a protocol

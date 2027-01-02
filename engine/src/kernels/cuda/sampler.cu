@@ -1404,9 +1404,13 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
     p.gumbel = p_in.gumbel || gumbel_env();            // the target's pick; greedy rows never read it
     if (n_tokens <= 0 || n_vocab <= 0) return;
     if (p.penalty_last_n > 0 && (history == nullptr || history_len <= 0)) {
-        std::fprintf(stderr, "sample_tokens: penalty_last_n %d needs a history (got %p, len %d)\n",
-                     p.penalty_last_n, (const void*) history, history_len);
-        std::exit(1);
+        // A penalty window over an empty reply history has nothing to count. The first token of a
+        // request is sampled by the solo run before any set_slot_history, so treat that as no
+        // penalty instead of killing the engine; the next position supplies the real history.
+        p.penalty_last_n = 0;
+        p.penalty_repeat = 1.0f;
+        p.penalty_freq = 0.0f;
+        p.penalty_present = 0.0f;
     }
     const unsigned shmem = (history != nullptr && history_len > 0 && p.penalty_last_n > 0)
                                ? (unsigned) ((n_vocab + 31) / 32) * sizeof(unsigned)   // the penalty bitmap

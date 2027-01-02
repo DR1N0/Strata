@@ -199,6 +199,8 @@ bool control_send_gen(BoundarySocket& sock, const GenFields& f, std::string& err
     j["seed"] = f.seed;
     j["ban_eos"] = f.ban_eos;
     j["ban_eos_first"] = f.ban_eos_first;
+    j["penalty_present"] = f.penalty_present;
+    j["penalty_last_n"] = f.penalty_last_n;
     return send_json(sock, j, err);
 }
 
@@ -226,6 +228,8 @@ bool gen_from_json(const json& j, GenFields& out, std::string& type_out, std::st
     out.seed = j.value("seed", uint64_t(0));
     out.ban_eos = j.value("ban_eos", false);
     out.ban_eos_first = j.value("ban_eos_first", false);
+    out.penalty_present = j.value("penalty_present", 0.0f);
+    out.penalty_last_n = j.value("penalty_last_n", 0);
     return true;
 }
 }  // namespace

@@ -1470,12 +1470,16 @@ catch (sycl::exception const &exc) {
 }
 
 void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
-                   const SamplerParams& p, int* out, void* stream) {
+                   const SamplerParams& p_in, int* out, void* stream) {
+    SamplerParams p = p_in;
     if (n_tokens <= 0 || n_vocab <= 0) return;
     if (p.penalty_last_n > 0 && (history == nullptr || history_len <= 0)) {
-        std::fprintf(stderr, "sample_tokens: penalty_last_n %d needs a history (got %p, len %d)\n",
-                     p.penalty_last_n, (const void*) history, history_len);
-        std::exit(1);
+        // A penalty window over an empty reply history has nothing to count. The first token of a
+        // request is sampled before any history exists; treat that as no penalty, not as a fatal error.
+        p.penalty_last_n = 0;
+        p.penalty_repeat = 1.0f;
+        p.penalty_freq = 0.0f;
+        p.penalty_present = 0.0f;
     }
     /*
     DPCT1083: The size of local memory in the migrated code may be different
