@@ -36642,6 +36642,10 @@ int main(int argc, char** argv) {
                 // read a never-populated slot buffer and silently compute over whatever that buffer happened
                 // to start as - this is the bug an earlier version of this change had, found by running real
                 // decode compute against known-good output, not by review.
+                // The solo run reads sampling_, not slot_sp_: copy the slot's per-request sampler (and its
+                // per-Gen logit bias, including Tectonic's EOS ban) so the first generated token obeys the
+                // same request as every token after it.
+                stage_ver.use_slot_sampling_for_solo(slot);
                 if (!stage_ver.run(1, &token, pos, &drive_pool_multi, &drive, &sampled, re) || drive.d.failed) {
                     if (re.empty()) re = "stage: expert worker failed"; return false;
                 }
@@ -36781,6 +36785,22 @@ int main(int argc, char** argv) {
                          (unsigned long long) rsp.seed, rsp.greedy ? "true" : "false");
             std::fflush(stderr);
             stage_ver.set_slot_sampling(slot, rsp);
+            // Tectonic no-answer guard: a continuation pass sets ban_eos so the model cannot repeat the
+            // exact terminal that just left it without an answer. The bias is per Gen (cleared here on
+            // every ordinary Gen) and max_new=1 on the caller's forced pass bounds the exception. -100
+            // is the same value Strata's serve-side think_eos_ban uses, so a sampler that treats large
+            // negative bias differently from -inf still matches the proven path.
+            std::vector<float> ban;
+            if (gf.ban_eos) {
+                ban.assign((size_t) g.n_vocab, 0.0f);
+                for (int64_t e : o.eos_ids) {
+                    if (e >= 0 && e < g.n_vocab) ban[(size_t) e] = -100.0f;
+                }
+            }
+            if (!stage_ver.set_slot_logit_bias(slot, ban, re)) return false;
+            std::fprintf(stderr, "DIAG sampling_stage: request=%s ban_eos=%s eos_ids=%zu vocab=%d\n",
+                         gf.request_id.c_str(), gf.ban_eos ? "true" : "false", o.eos_ids.size(), g.n_vocab);
+            std::fflush(stderr);
             return true;
         };
         bool ok = false;

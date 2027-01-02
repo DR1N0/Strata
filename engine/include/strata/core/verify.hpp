@@ -439,6 +439,13 @@ public:
         }
         if (next_) next_->set_slot_sampling(slot, sp);
     }
+    /// The first decode token after a reset/prefill runs through the solo run(), which reads sampling_.
+    /// Give that run this slot's per-request sampling and logit bias too; otherwise the process-wide
+    /// startup sampler wins for exactly one token and a per-Gen EOS ban is silently ignored there.
+    void use_slot_sampling_for_solo(int slot) {
+        if (slot >= 0 && slot < (int) slot_sp_.size()) sampling_ = slot_sp_[(size_t) slot];
+        if (next_) next_->use_slot_sampling_for_solo(slot);
+    }
     /// A slot's logit bias (n_vocab floats; empty = none), added before the penalties and filters of its row, as a solo request's.  Reaches the last stage.
     bool set_slot_logit_bias(int slot, const std::vector<float>& bias, std::string& err);
     /// The slot's reply tail for its penalty window: the `n` tokens its session consumed since the reply began (the last penalty_last_n are used), the

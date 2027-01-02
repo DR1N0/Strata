@@ -137,6 +137,10 @@ struct GenFields {
     float top_p = 1.0f;
     int top_k = 20;
     uint64_t seed = 0;
+    // Tectonic no-answer guard: suppress the model's stop tokens for this Gen (normally a max_new=1
+    // continuation) so the next step cannot immediately end the same way again. False is the historical
+    // behavior for every existing Gen.
+    bool ban_eos = false;
 };
 bool control_send_gen(BoundarySocket& sock, const GenFields& f, std::string& err);
 /// `type_out` lets a caller peek what arrived without guessing; a non-"gen" message here is a protocol
