@@ -36476,6 +36476,11 @@ int main(int argc, char** argv) {
         // after every reset_stage (a new request takes the slot and must re-run solo + copy-in before any
         // run_slot_rows call can read that slot's buffer correctly) - see compute_stage.
         std::vector<bool> slot_primed((size_t) n_slots, false);
+        // Per slot: the current Gen asked for EOS to be suppressed on its FIRST decoded token only
+        // (Tectonic's zero-token guard). sampling_stage sets it and applies the bias; compute_stage
+        // clears both right after that first token has been sampled, so every later position can
+        // stop normally again.
+        std::vector<uint8_t> ban_eos_first_pending((size_t) n_slots, 0);
         const int64_t stage_hc_n = (int64_t) g.hc * g.n_embd;
         auto prefill_stage = [&](int slot, const int32_t* tokens, int64_t n, int64_t pos0, const float* hand_rows,
                                  int64_t hand_elems, const std::atomic<bool>* cancelled,
@@ -36742,6 +36747,15 @@ int main(int argc, char** argv) {
                 }
                 sampled = outs[0];
             }
+            if (slot >= 0 && (size_t) slot < ban_eos_first_pending.size() && ban_eos_first_pending[(size_t) slot]) {
+                std::vector<float> no_bias;
+                if (!stage_ver.set_slot_logit_bias(slot, no_bias, re)) return false;
+                ban_eos_first_pending[(size_t) slot] = 0;
+                std::fprintf(stderr,
+                             "DIAG sampling_stage: slot=%d first token produced; EOS allowed from the next position\n",
+                             slot);
+                std::fflush(stderr);
+            }
             if (std::getenv("TECTONIC_DEBUG_COMPUTE")) {
                 std::fprintf(stderr, "DBG compute_stage: slot=%d pos=%lld sampled=%d\n", slot, (long long) pos, sampled);
             }
@@ -36811,15 +36825,19 @@ int main(int argc, char** argv) {
             // is the same value Strata's serve-side think_eos_ban uses, so a sampler that treats large
             // negative bias differently from -inf still matches the proven path.
             std::vector<float> ban;
-            if (gf.ban_eos) {
+            if (gf.ban_eos || gf.ban_eos_first) {
                 ban.assign((size_t) g.n_vocab, 0.0f);
                 for (int64_t e : o.eos_ids) {
                     if (e >= 0 && e < g.n_vocab) ban[(size_t) e] = -100.0f;
                 }
             }
+            if (slot >= 0 && (size_t) slot < ban_eos_first_pending.size()) {
+                ban_eos_first_pending[(size_t) slot] = gf.ban_eos_first ? 1 : 0;
+            }
             if (!stage_ver.set_slot_logit_bias(slot, ban, re)) return false;
-            std::fprintf(stderr, "DIAG sampling_stage: request=%s ban_eos=%s eos_ids=%zu vocab=%d\n",
-                         gf.request_id.c_str(), gf.ban_eos ? "true" : "false", o.eos_ids.size(), g.n_vocab);
+            std::fprintf(stderr, "DIAG sampling_stage: request=%s ban_eos=%s ban_eos_first=%s eos_ids=%zu vocab=%d\n",
+                         gf.request_id.c_str(), gf.ban_eos ? "true" : "false",
+                         gf.ban_eos_first ? "true" : "false", o.eos_ids.size(), g.n_vocab);
             std::fflush(stderr);
             return true;
         };

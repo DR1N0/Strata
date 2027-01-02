@@ -141,6 +141,12 @@ struct GenFields {
     // continuation) so the next step cannot immediately end the same way again. False is the historical
     // behavior for every existing Gen.
     bool ban_eos = false;
+    // Suppress the stop tokens for this Gen's FIRST decoded token only; after that token is produced
+    // the slot's bias is cleared and the model may stop normally. Tectonic sets it on ordinary
+    // attempts so a sample that would pick EOS at position 0 (a zero-token completion, observed with
+    // both thinking on and off) produces at least one real token instead. When ban_eos is also set,
+    // the whole Gen keeps its ban; this flag still marks the same first-token point.
+    bool ban_eos_first = false;
 };
 bool control_send_gen(BoundarySocket& sock, const GenFields& f, std::string& err);
 /// `type_out` lets a caller peek what arrived without guessing; a non-"gen" message here is a protocol
